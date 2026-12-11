@@ -2,39 +2,50 @@
 
 # grundwerk.
 
-## Lightweight Infrastructure Utilities
+## Lightweight Distributed Resource Management
 
-**Observe. Isolate. Enforce.**
+**Resources. Identities. Access.**
 
-Grundwerk is a lightweight Python toolkit for observing and managing computational execution environments.
+Grundwerk is a lightweight Python toolkit for managing distributed computational infrastructure, identities and resource access.
 
-It provides a consistent interface to existing system monitoring, container management and resource enforcement mechanisms.
+It provides a consistent interface to hardware, processes, containers, databases and services across independent infrastructure nodes.
 
-Status: **planning** - nothing usable yet.
+Status: **planning** — not yet ready for use.
 
 ### Scope
 
-- Host and process monitoring.
-- CPU, memory and GPU telemetry.
-- Docker container lifecycle management.
+- Identity, group and credential management.
+- Scoped roles, grants and access control.
+- Distributed node registration and resource discovery.
+- Host, process, CPU, memory and GPU monitoring.
+- Service registration and lifecycle management.
+- Container management and resource enforcement.
 - Workload-level resource accounting.
-- Execution limits and timeouts.
-- Infrastructure event reporting.
-- Controlled workload termination.
+- Delegated infrastructure administration.
+- Auditable authorization decisions.
 
 ### Design principles
 
 - Lightweight and independently usable.
-- Local-first operation.
+- Local-first, distributed by design.
 - Minimal dependencies.
-- No mandatory external services.
-- Reuse established infrastructure mechanisms.
-- Explicit resource constraints.
-- Optional integration with Gleitzeit and Weitblick.
+- Optional network services.
+- No mandatory external infrastructure.
+- Explicit trust boundaries and scoped permissions.
+- Local enforcement of resource access.
+- Reuse of established operating-system and container mechanisms.
+
+### Architecture
+
+A Grundwerk instance can operate as an identity authority, a resource node, an administrative controller, or a combination of these.
+
+Multiple instances can cooperate across machines while retaining control over their local resources.
+
+Applications interact with registered identities, resources and services through consistent discovery and authorization interfaces.
 
 ### Non-goals
 
-Grundwerk provides lightweight, distributed resource and identity management. It is intentionally not:
+Grundwerk is intentionally not:
 
 - A workflow orchestration or task scheduling engine.
 - A container orchestration platform or Kubernetes replacement.
@@ -43,10 +54,13 @@ Grundwerk provides lightweight, distributed resource and identity management. It
 - A replacement for operating-system security, container isolation or database-native access controls.
 - A comprehensive infrastructure observability platform.
 
-Grundwerk integrates with existing infrastructure and exposes its resources, identities and services through a consistent management and authorization interface. It operates independently of Gleitzeit and does not require a workflow engine.
-
 ### Ecosystem integration
 
-Grundwerk complements the Gleitzeit ecosystem by providing infrastructure observations and execution controls when required.
+Grundwerk provides the infrastructure foundation for the Gleitzeit ecosystem.
 
-It is an optional supporting utility, not a foundational dependency of the architecture.
+- **Grundwerk** — infrastructure and resource management.
+- **Gleitzeit** — auditable workflow execution.
+- **Planspiel** — reproducible world simulation.
+- **Weitblick** — predictive runtime oversight.
+
+Grundwerk operates independently of these applications and does not require a workflow engine.
