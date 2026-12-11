@@ -40,6 +40,6 @@ It does not replace Docker, Kubernetes, Prometheus or existing operating-system 
 
 ### Ecosystem integration
 
-Grundwerk complements the DOS Agents ecosystem by providing infrastructure observations and execution controls when required.
+Grundwerk complements the Gleitzeit ecosystem by providing infrastructure observations and execution controls when required.
 
 It is an optional supporting utility, not a foundational dependency of the architecture.
