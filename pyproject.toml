@@ -11,13 +11,22 @@ license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{name = "Leif Markthaler"}]
-keywords = ["infrastructure", "monitoring", "containers", "resource limits"]
+keywords = ["identity", "access control", "infrastructure", "resources"]
 classifiers = [
     "Development Status :: 1 - Planning",
     "Programming Language :: Python :: 3",
 ]
 
-# No dependencies: independently usable; integration with Gleitzeit and Weitblick is optional
+# The core has no dependencies (SQLite is in the standard library); integration with Gleitzeit
+# and Weitblick is optional
+dependencies = []
+
+[project.optional-dependencies]
+redis = ["redis>=5"]                      # RedisStore - a shared store (e.g. Gleitzeit's Redis)
+test = ["pytest>=8", "redis>=5"]
+
+[project.scripts]
+grundwerk = "grundwerk.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
