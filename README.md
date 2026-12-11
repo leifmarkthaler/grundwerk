@@ -61,6 +61,6 @@ Grundwerk provides the infrastructure foundation for the Gleitzeit ecosystem.
 - **Grundwerk** — infrastructure and resource management.
 - **Gleitzeit** — auditable workflow execution.
 - **Planspiel** — reproducible world simulation.
-- **Weitblick** — predictive runtime oversight.
+- **Weitblick** — predictive runtime oversight (planned).
 
 Grundwerk operates independently of these applications and does not require a workflow engine.
