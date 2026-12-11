@@ -17,13 +17,18 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 
-# The core has no dependencies (SQLite is in the standard library); integration with Gleitzeit
-# and Weitblick is optional
-dependencies = []
+# Core: Redis is Grundwerk's store (decision 0007), httpx its client, pydantic its models (0009).
+# redis-server itself is not a Python package - it is the one runtime dependency outside Python
+# (decision 0008), found on the PATH by the managed mode.
+dependencies = [
+    "redis>=5",
+    "httpx>=0.24",
+    "pydantic>=2",
+]
 
 [project.optional-dependencies]
-redis = ["redis>=5"]                      # RedisStore - a shared store (e.g. Gleitzeit's Redis)
-test = ["pytest>=8", "redis>=5"]
+server = ["fastapi>=0.115", "uvicorn>=0.23"]   # the Grundwerk service (A4)
+test = ["pytest>=8"]
 
 [project.scripts]
 grundwerk = "grundwerk.cli:main"
