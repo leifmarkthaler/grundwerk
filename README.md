@@ -2,15 +2,15 @@
 
 # grundwerk.
 
-## Lightweight Distributed Resource Management
+## Lightweight Distributed Resource Management for Gleitzeit
 
 **Resources. Identities. Access.**
 
-Grundwerk is a lightweight Python toolkit for managing distributed computational infrastructure, identities and resource access.
+Grundwerk provides the infrastructure foundation for [Gleitzeit](https://pypi.org/project/gleitzeit/)'s distributed execution architecture.
 
-It provides a consistent interface to hardware, processes, containers, databases and services across independent infrastructure nodes.
+It manages identities, access rights, hardware resources and services across independent infrastructure nodes, enabling Gleitzeit to execute workflows within explicitly authorized and controlled environments.
 
-Grundwerk is built for the processes [Gleitzeit](https://pypi.org/project/gleitzeit/) runs: it provides the identities, access decisions and infrastructure resources behind Gleitzeit's workflows. It can also be used on its own.
+Grundwerk operates independently of Gleitzeit at runtime, but its scope and development are driven by the requirements of the Gleitzeit ecosystem.
 
 Status: **planning** — not yet ready for use.
 
@@ -28,7 +28,7 @@ Status: **planning** — not yet ready for use.
 
 ### Design principles
 
-- Lightweight and independently usable.
+- Lightweight and independently operable.
 - Local-first, distributed by design.
 - Minimal dependencies.
 - Optional network services.
@@ -55,6 +55,8 @@ Grundwerk is intentionally not:
 - A general-purpose remote shell or infrastructure provisioning system.
 - A replacement for operating-system security, container isolation or database-native access controls.
 - A comprehensive infrastructure observability platform.
+
+Grundwerk is not intended to become a general-purpose infrastructure management platform. Its development is guided by the requirements of Gleitzeit and its ecosystem.
 
 ### Ecosystem integration
 
