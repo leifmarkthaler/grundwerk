@@ -1,4 +1,17 @@
 dist/
 build/
 *.egg-info/
+.DS_Store
 __pycache__/
+
+# design working space (drafts, reviews, plans) - not shipped
+docs/design/
+
+# private to-do list - not shipped
+TODO.md
+
+# external audits and their working notes - private
+audit/
+
+# the decision log - private (what was decided, why, by whom)
+decisions/
