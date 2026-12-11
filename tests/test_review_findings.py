@@ -60,7 +60,7 @@ def test_p0_redis_initialization_is_atomic():
 
     def init():
         try:
-            seen.append(RedisStore(c, aid).run(lambda t: t.meta()))
+            seen.append(RedisStore(c, aid, create=True).run(lambda t: t.meta()))
         except Exception as e:  # noqa: BLE001
             errors.append(repr(e))
     ts = [threading.Thread(target=init) for _ in range(8)]
@@ -94,7 +94,7 @@ def test_redis_failure_model_a_foreign_key_is_reported_not_ignored():
     from grundwerk.store import Unavailable
     aid = ids.new_id("authority")
     try:
-        a = Authority(RedisStore(c, aid), POLICY)
+        a = Authority(RedisStore(c, aid, create=True), POLICY)
         _, admin = a.bootstrap("root")
         c.set("{gw:" + aid + "}:t:groups", "not a hash")          # foreign write, wrong type
         with pytest.raises(Unavailable):

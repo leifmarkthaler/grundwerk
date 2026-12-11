@@ -43,7 +43,7 @@ def make_store(client):
     def make(authority_id=None, on=None):
         aid = authority_id or ids.new_id("authority")
         made.append((on or client, aid))
-        return RedisStore(on or client, aid)
+        return RedisStore(on or client, aid, create=True)
     yield make
     for c, aid in made:
         drop(c, aid)

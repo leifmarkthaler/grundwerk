@@ -234,7 +234,8 @@ def test_an_unavailable_store_never_allows(auth, monkeypatch):
 def test_an_unreachable_redis_is_unavailable_not_allowed():  # noqa: D103
     import redis
     with pytest.raises(Unavailable):
-        RedisStore(redis.Redis(host="127.0.0.1", port=1, socket_connect_timeout=0.5), ids.new_id("authority"))
+        RedisStore(redis.Redis(host="127.0.0.1", port=1, socket_connect_timeout=0.5), ids.new_id("authority"),
+                   create=True)
 
 
 def test_two_authorities_never_mix(make_store):
@@ -317,3 +318,12 @@ def test_concurrent_changes_give_decisions_consistent_with_one_revision(make_sto
         return member_at[last]
     assert decisions and all(d.allowed == held(d.store["revision"]) for d in decisions)
     assert {d.allowed for d in decisions} == {True, False}
+
+
+def test_opening_never_creates_an_empty_authority(client):
+    """A Redis that comes up without its data must fail, not serve a fresh empty authority."""
+    from grundwerk.store import Missing
+    aid = ids.new_id("authority")
+    with pytest.raises(Missing, match="restore it from a backup"):
+        RedisStore(client, aid)
+    assert not list(client.scan_iter("{gw:" + aid + "}*"))       # nothing was written

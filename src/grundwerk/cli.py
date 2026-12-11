@@ -97,7 +97,7 @@ def main(argv=None) -> int:
     try:
         if a.cmd == "init":
             aid = a.authority or ids.new_id("authority")
-            RedisStore(_client(a.redis), aid)
+            RedisStore(_client(a.redis), aid, create=True)
             print(aid)
         elif a.cmd == "bootstrap":
             policy = Policy.from_dict(json.load(open(a.policy))) if a.policy else None

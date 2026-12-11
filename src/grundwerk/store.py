@@ -30,6 +30,10 @@ class Unavailable(RuntimeError):
     """The store cannot be read or written - callers fail closed."""
 
 
+class Missing(Unavailable):
+    """The authority's store is not in this Redis - opening never creates one."""
+
+
 class Migrating(Unavailable):
     """A migration holds the store: writes wait until it is finished (reads continue)."""
 
@@ -172,11 +176,17 @@ class _Keys:
 class RedisStore(Store):
     """`client`: a synchronous redis-py client (grundwerk[redis])."""
 
-    def __init__(self, client, authority_id: str, prefix: str = "gw", retries: int = 50):
+    def __init__(self, client, authority_id: str, prefix: str = "gw", retries: int = 50, create: bool = False):
+        """Open an existing authority's store - or, with create=True, create it if it does not
+        exist. Opening never creates: a store that should be there and is not (a Redis started
+        without its data) is an error, never a fresh empty authority."""
         self.client, self.retries = client, retries
         self.k = _Keys(authority_id, prefix)
         self.authority_id = authority_id
-        self.initialize(authority_id)
+        if create:
+            self.initialize(authority_id)
+        else:
+            self.open(authority_id)
 
     _INIT = """
     if redis.call('EXISTS', KEYS[1]) == 0 then
@@ -185,6 +195,20 @@ class RedisStore(Store):
     end
     return redis.call('HGET', KEYS[1], 'authority_id')
     """
+
+    def open(self, authority_id):
+        """Check that this authority's store exists and is this authority's."""
+        import redis
+        try:
+            owner = self.client.hget(self.k.meta, "authority_id")
+        except (redis.ConnectionError, redis.TimeoutError, redis.ResponseError) as e:
+            raise Unavailable(f"redis: {e}") from e
+        if owner is None:
+            raise Missing(f"no store for authority {authority_id} in this Redis - restore it from a backup; "
+                          f"a new authority is created only by `grundwerk init`")
+        if json.loads(owner) != authority_id:
+            raise ValueError(f"this store belongs to authority {json.loads(owner)}, not {authority_id}")
+        return self.run(lambda t: t.meta())
 
     def initialize(self, authority_id):
         """Create the store's identity or check it - one script, atomic: concurrent initializers
