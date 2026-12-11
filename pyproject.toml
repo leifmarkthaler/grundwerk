@@ -4,17 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grundwerk"
-version = "0.0.1.dev0"
-description = "Reserved name - a placeholder for a planned package; nothing usable yet."
+version = "0.0.1.dev1"
+description = "Lightweight Infrastructure Utilities."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{name = "Leif Markthaler"}]
+keywords = ["infrastructure", "monitoring", "containers", "resource limits"]
 classifiers = [
     "Development Status :: 1 - Planning",
     "Programming Language :: Python :: 3",
 ]
+
+# No dependencies: independently usable; integration with Gleitzeit and Weitblick is optional
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,3 +1,3 @@
-"""grundwerk - reserved name (planning; nothing usable yet)."""
+"""grundwerk - lightweight infrastructure utilities (planning; nothing usable yet)."""
 
-__version__ = "0.0.1.dev0"
+__version__ = "0.0.1.dev1"
