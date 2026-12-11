@@ -2,13 +2,13 @@
 
 Identity core (0.1, milestone A): an authority's principals (human, service, worker),
 credentials, groups, grants on structured scopes, and consistent decisions - stored in
-SQLite (standalone) or Redis (shared). See authority.py."""
+Grundwerk's own Redis. See authority.py."""
 from .authority import Authority, Decision, NotAuthorized, Policy
 from .scope import INSTALLATION, Scope, ScopeError
-from .store import Conflict, RedisStore, SqliteStore, Unavailable
+from .store import Conflict, RedisStore, Unavailable
 from . import ids
 
 __version__ = "0.0.1.dev3"
 
 __all__ = ["Authority", "Decision", "NotAuthorized", "Policy", "Scope", "ScopeError", "INSTALLATION",
-           "SqliteStore", "RedisStore", "Unavailable", "Conflict", "ids", "__version__"]
+           "RedisStore", "Unavailable", "Conflict", "ids", "__version__"]

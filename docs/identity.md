@@ -1,13 +1,15 @@
 # Identities and access - the identity core
 
 An **authority** holds principals, credentials, groups and grants, and decides whether a
-credential may act with a role on a scope. Stored in SQLite (standalone, standard library) or
-Redis (`grundwerk[redis]`, shared - e.g. Gleitzeit's instance). No service runs for it.
+credential may act with a role on a scope. Stored in **Grundwerk's own Redis** (`grundwerk[redis]`) -
+never Gleitzeit's: each application owns its database, and they reach each other only through
+their APIs (decisions 0005, 0006).
 
 ```python
-from grundwerk import Authority, Policy, Scope, SqliteStore, ids
+import redis
+from grundwerk import Authority, Policy, RedisStore, Scope, ids
 
-store = SqliteStore("identity.db", ids.new_id("authority"))
+store = RedisStore(redis.Redis.from_url("redis://grundwerk-redis:6379/0"), ids.new_id("authority"))
 policy = Policy(administers={"admin": {"admin", "runner"}}, bootstrap_role="admin", version="app-roles/1")
 auth = Authority(store, policy)
 admin_id, admin = auth.bootstrap("Leif")                     # once; the token is shown only here
@@ -50,6 +52,9 @@ revision)` - with a hash over all of it. Credential, principal, memberships and 
 one consistent transaction: a decision never mixes two states (tested under concurrent changes,
 and shown to fail when the consistency check is removed).
 
+Reading the administrative state is also a decision: `export` and `log` are for installation
+administrators; a principal's entity hash for the principal itself or an administrator of its home.
+
 ## Administration
 
 Every change - principals, credentials, groups, memberships, grants - is a decision plus a ceiling,
@@ -71,18 +76,29 @@ migration, never a silent widening.
 - **Check and use are not one transaction.** An application acts after the decision; a revocation
   in between takes effect from the next check. Re-check immediately before sensitive commits and
   record the decision's revision.
-- **Whoever can write the store is all-powerful** - Redis or the SQLite file are infrastructure, not
-  users' to reach. The log is a record, not a signature.
+- **Whoever can write the store is all-powerful** - Grundwerk's Redis is infrastructure, not users'
+  to reach, and no other application's. The log is a record, not a signature.
 - **Redis has no rollback.** MULTI/EXEC is atomic against concurrent clients, but a command that fails
-  inside it (possible only if something else wrote one of the authority's keys with another type) does
-  not undo the others. Such a failure is reported as unavailable, never ignored; the store must then
-  be restored. Keep an authority's keys (`{gw:<authority>}:*`) to Grundwerk alone.
-- **Rollback is invisible to a revision alone.** After restoring a backup call `new_generation`
-  before the authority serves. Back up SQLite with `SqliteStore.backup` (or `grundwerk backup`): a
-  copy of the database file can miss committed data held in the WAL file (tested).
+  inside it does not undo the others. Every key a commit writes is type-checked first, inside the
+  WATCH, so a key damaged by something else stops the commit before anything is written (tested; with
+  the check removed the same test shows a half-applied grant). A failure inside EXEC regardless is
+  reported as unavailable, never ignored. Keep an authority's keys (`{gw:<authority>}:*`) to
+  Grundwerk alone.
+- **A lost reply is ambiguous.** If the connection drops after a commit was sent, the operation is
+  reported unavailable but may have been applied (tested). Re-read before retrying an operation that
+  is not idempotent (creating a group or a principal).
+- **Durability is Redis's.** Run Grundwerk's Redis with `appendonly yes`, `appendfsync everysec` (up
+  to about a second of acknowledged writes can be lost on a crash - a revocation included; use
+  `always` where that matters), `maxmemory-policy noeviction`, a persistent volume, and its own memory
+  limit. Authority keys never expire.
+- **Rollback is invisible to a revision alone.** Back up with Redis (an RDB snapshot or the AOF), and
+  after restoring call `new_generation` before the authority serves (tested). A consumer can detect
+  a missed one: remember the highest revision seen per (store_id, generation) and refuse a decision
+  with a lower one.
 - A hash identifies a version of a record - not who wrote it, nor that it is current.
 
 ## Command line
 
-`grundwerk init | bootstrap | check | export | backup | new-generation` for a SQLite authority
-(tokens from `GRUNDWERK_TOKEN`, never from arguments).
+`grundwerk init | bootstrap | check | export | new-generation` against Grundwerk's Redis
+(`--redis` or `GRUNDWERK_REDIS`; `--authority` or `GRUNDWERK_AUTHORITY` when it holds several;
+tokens from `GRUNDWERK_TOKEN`, never from arguments).

@@ -1,42 +1,63 @@
-"""grundwerk - a minimal administration command line for a SQLite authority.
+"""grundwerk - a minimal administration command line for an authority in Grundwerk's Redis.
 
-    grundwerk init identity.db                       # a new authority (prints its id)
-    grundwerk bootstrap identity.db "Leif"           # the first administrator (prints the token once)
-    grundwerk check identity.db --namespace research --role runner     # token from GRUNDWERK_TOKEN
-    grundwerk export identity.db                     # everything but secrets, as JSON
-    grundwerk backup identity.db copy.db             # a consistent copy
-    grundwerk new-generation identity.db             # after restoring a backup, before it serves
+    grundwerk init                                   # a new authority (prints its id)
+    grundwerk bootstrap "Leif" [--policy policy.json]   # the first administrator (prints the token once)
+    grundwerk check --namespace research --role runner  # may GRUNDWERK_TOKEN act as runner there?
+    grundwerk export                                 # everything but secrets, as JSON (administrators)
+    grundwerk new-generation                         # after restoring a backup, before it serves
 
-The policy (which roles administer what) belongs to the application and is bound to the
-store at bootstrap: every later command uses the store's own policy. `bootstrap --policy
-policy.json` sets it ({"administers": {role: [grantable roles]}, "bootstrap_role": ...,
-"version": ...}); without, a generic one (`admin` administers everything, `ns-admin`
-grants `runner`/`viewer`).
-Tokens are read from GRUNDWERK_TOKEN, never from arguments (they would land in shell history)."""
+Where: --redis (or GRUNDWERK_REDIS, default redis://127.0.0.1:6379/0) - Grundwerk's own Redis,
+never Gleitzeit's; --authority (or GRUNDWERK_AUTHORITY) - optional when the Redis holds exactly
+one authority.
+
+The policy (which roles administer what) belongs to the application and is bound to the store
+at bootstrap: every later command uses the store's own policy. `bootstrap --policy policy.json`
+sets it ({"administers": {role: [grantable roles]}, "bootstrap_role": ..., "version": ...});
+without, a generic one (`admin` administers everything, `ns-admin` grants `runner`/`viewer`).
+Tokens are read from GRUNDWERK_TOKEN, never from arguments (they would land in shell history).
+Backups are Redis backups (docs/identity.md): restore, then `new-generation`."""
 import argparse
 import json
 import os
-import sqlite3
 import sys
 
 from .authority import Authority, Policy
 from .scope import Scope
-from .store import SqliteStore
+from .store import RedisStore, Unavailable
 from . import ids
 
 GENERIC = Policy(administers={"admin": {"admin", "ns-admin", "runner", "viewer"}, "ns-admin": {"runner", "viewer"}},
                  bootstrap_role="admin", version="grundwerk-generic/1")
 
 
-def _open(path: str, policy: Policy = None) -> Authority:
-    if not os.path.exists(path):
-        sys.exit(f"{path}: no such store - grundwerk init {path}")
-    with sqlite3.connect(path) as c:
-        meta = dict(c.execute("SELECT name, value FROM meta"))
-    if "authority_id" not in meta:
-        sys.exit(f"{path}: not a grundwerk store")
-    bound = Policy.from_dict(json.loads(meta["policy"])) if "policy" in meta else None
-    return Authority(SqliteStore(path, json.loads(meta["authority_id"])), bound or policy or GENERIC)
+def _client(url: str):
+    try:
+        import redis
+    except ImportError:
+        sys.exit("pip install 'grundwerk[redis]'")
+    return redis.Redis.from_url(url, socket_timeout=10)
+
+
+def _authorities(client) -> list:
+    out = []
+    for key in client.scan_iter("{gw:auth_*}:meta"):
+        k = key.decode() if isinstance(key, bytes) else key
+        out.append(k[len("{gw:"):k.index("}")])
+    return sorted(out)
+
+
+def _open(a, policy: Policy = None) -> Authority:
+    client = _client(a.redis)
+    aid = a.authority
+    if not aid:
+        found = _authorities(client)
+        if len(found) != 1:
+            sys.exit(f"{len(found)} authorities in {a.redis} - name one with --authority" if found
+                     else f"no authority in {a.redis} - grundwerk init")
+        aid = found[0]
+    raw = client.hget("{gw:" + aid + "}:meta", "policy")
+    bound = Policy.from_dict(json.loads(raw)) if raw else None
+    return Authority(RedisStore(client, aid), bound or policy or GENERIC)
 
 
 def _token() -> str:
@@ -48,47 +69,39 @@ def _token() -> str:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="grundwerk", description=__doc__.split("\n\n")[0])
+    p.add_argument("--redis", default=os.environ.get("GRUNDWERK_REDIS", "redis://127.0.0.1:6379/0"))
+    p.add_argument("--authority", default=os.environ.get("GRUNDWERK_AUTHORITY"))
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("init").add_argument("store")
+    sub.add_parser("init")
     b = sub.add_parser("bootstrap")
-    b.add_argument("store")
     b.add_argument("label")
     b.add_argument("--policy", help="the application's policy as JSON (default: a generic one)")
     c = sub.add_parser("check")
-    c.add_argument("store")
-    c.add_argument("--namespace")
-    c.add_argument("--node")
-    c.add_argument("--kind")
-    c.add_argument("--id")
+    for f in ("namespace", "node", "kind", "id"):
+        c.add_argument(f"--{f}")
     c.add_argument("--role", action="append", required=True)
-    sub.add_parser("export").add_argument("store")
-    k = sub.add_parser("backup")
-    k.add_argument("store")
-    k.add_argument("target")
-    sub.add_parser("new-generation").add_argument("store")
+    sub.add_parser("export")
+    sub.add_parser("new-generation")
     a = p.parse_args(argv)
-
-    if a.cmd == "init":
-        if os.path.exists(a.store):
-            sys.exit(f"{a.store} exists")
-        aid = ids.new_id("authority")
-        SqliteStore(a.store, aid)
-        print(aid)
-    elif a.cmd == "bootstrap":
-        policy = Policy.from_dict(json.load(open(a.policy))) if a.policy else None
-        pid, token = _open(a.store, policy).bootstrap(a.label)
-        print(json.dumps({"principal": pid, "token": token, "note": "shown once - store it now"}, indent=1))
-    elif a.cmd == "check":
-        d = _open(a.store).check(_token(), Scope(namespace=a.namespace, node=a.node, kind=a.kind, id=a.id), a.role)
-        print(json.dumps(d.to_dict(), indent=1))
-        return 0 if d.allowed else 1
-    elif a.cmd == "export":
-        print(json.dumps(_open(a.store).export(), indent=1))
-    elif a.cmd == "backup":
-        _open(a.store).store.backup(a.target)
-        print(f"backup written to {a.target} - restore: open it, then grundwerk new-generation {a.target}")
-    elif a.cmd == "new-generation":
-        print(_open(a.store).new_generation(_token()))
+    try:
+        if a.cmd == "init":
+            aid = a.authority or ids.new_id("authority")
+            RedisStore(_client(a.redis), aid)
+            print(aid)
+        elif a.cmd == "bootstrap":
+            policy = Policy.from_dict(json.load(open(a.policy))) if a.policy else None
+            pid, token = _open(a, policy).bootstrap(a.label)
+            print(json.dumps({"principal": pid, "token": token, "note": "shown once - store it now"}, indent=1))
+        elif a.cmd == "check":
+            d = _open(a).check(_token(), Scope(namespace=a.namespace, node=a.node, kind=a.kind, id=a.id), a.role)
+            print(json.dumps(d.to_dict(), indent=1))
+            return 0 if d.allowed else 1
+        elif a.cmd == "export":
+            print(json.dumps(_open(a).export(_token()), indent=1))
+        elif a.cmd == "new-generation":
+            print(_open(a).new_generation(_token()))
+    except Unavailable as e:
+        sys.exit(f"unavailable: {e}")
     return 0
 
 

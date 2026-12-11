@@ -32,4 +32,17 @@ Hardening after review (ChatGPT, of 78c974b - every finding written as a test th
 - Scopes and ids reject trailing newlines (`fullmatch`) (P2).
 - Redis failure model documented and tested: an error inside EXEC is reported, not ignored.
 
-Milestone B (node registry over HTTPS, `grundwerk[node]`) follows.
+Redis-first (decisions 0005-0007):
+
+- **SQLite removed**: Grundwerk's authoritative store is its own Redis (never Gleitzeit's - each
+  application owns its database). The command line takes `--redis` / `--authority`; `backup` is gone
+  (Redis backups, then `new-generation`).
+- **Reading needs a reader**: `export(actor)` and `log(actor)` for installation administrators;
+  `entity_hash(actor, principal)` for the principal or an administrator of its home.
+- **Known damage refused before writing**: every key a commit writes is type-checked inside the
+  WATCH; a lost EXEC reply is reported as unavailable and documented as ambiguous.
+- Delegation tested along every path: later grants, later group membership, re-activation;
+  credentials from installation administrators follow later grants (intended).
+
+Next: schema versions and migrations, durability and isolation tests (two Redis services), then the
+Grundwerk server - the identity API Gleitzeit calls - and the node registry.

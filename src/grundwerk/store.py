@@ -1,30 +1,25 @@
-"""Storage for one identity authority - SQLite (standalone, stdlib) or Redis (shared,
-e.g. Gleitzeit's instance). One interface, one consistency rule:
+"""Storage for one identity authority - Redis, Grundwerk's own instance (decisions 0005-0007):
+authoritative, persistent (AOF, noeviction, no TTL on authority keys - docs/identity.md).
 
-- `store.run(fn, write)` calls fn(txn) against one consistent state. A write
-  transaction's changes, the revision increment and its administrative log entry
-  are committed together or not at all.
-- SQLite: a read is one read transaction (a snapshot); a write holds the database's
-  write lock (BEGIN IMMEDIATE).
-- Redis: every write increments the revision in the same MULTI/EXEC as its changes;
-  a transaction WATCHes the revision, reads, and commits (or, for a read, only
-  validates) - if anything was written meanwhile EXEC fails and fn runs again. Every
-  key of an authority shares one hash slot ({gw:<authority>}), so this holds on
-  Redis Cluster too. The limit: MULTI/EXEC is atomic against concurrent clients, not
-  against a command failing inside EXEC (Redis has no rollback) - which happens only
-  if something else wrote a key of this authority with another type. Such an error is
-  reported as Unavailable, never ignored; the store is then damaged and must be
-  restored. Keep an authority's keys to Grundwerk alone.
+- `store.run(fn, write)` calls fn(txn) against one consistent state. Every write increments the
+  revision in the same MULTI/EXEC as its changes and its log entries; a transaction WATCHes the
+  revision, reads, and commits (or, for a read, only validates) - if anything was written meanwhile
+  EXEC fails and fn runs again. Every key of an authority shares one hash slot ({gw:<authority>}),
+  so this holds on Redis Cluster too.
+- The limits: MULTI/EXEC is atomic against concurrent clients, not against a command failing inside
+  EXEC (Redis has no rollback) - which happens only if something else wrote a key of this authority
+  with another type. Every key a commit writes is type-checked inside the WATCH first: known damage
+  is refused before anything is written ("store damaged"); a failure inside EXEC regardless is
+  reported as Unavailable, never ignored. And a commit whose EXEC reply is lost (the connection
+  drops after sending it) is ambiguous - it may have been applied: reported as Unavailable; re-read
+  before retrying an operation that is not idempotent. Keep an authority's keys to Grundwerk alone.
 
-The logic lives in authority.py once, over this interface - the two backends cannot
-diverge in what they decide (tests run the same suite on both).
-
-Records are plain JSON per (table, key); index sets name related keys
-(`member_of:<principal>` -> group ids). Store identity: (authority_id, store_id,
-generation, revision) - a restored backup must get a new generation before it serves
+The logic lives in authority.py over this interface (a narrow one - for tests and a future backend,
+not a multi-database framework). Records are plain JSON per (table, key); index sets name related
+keys (`member_of:<principal>` -> group ids). Store identity: (authority_id, store_id, generation,
+revision) - a restored backup must get a new generation before it serves
 (`Authority.new_generation`), because a revision alone cannot reveal a rollback."""
 import json
-import sqlite3
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -134,183 +129,6 @@ def _new_meta(authority_id: str) -> Dict:
             "schema": SCHEMA, "created_at": time.time()}
 
 
-# ---------------------------------------------------------------- SQLite
-
-class _SqliteTxn(Txn):
-    def __init__(self, conn: sqlite3.Connection, write: bool):
-        super().__init__(write)
-        self.conn = conn
-
-    def _get(self, table, key):
-        row = self.conn.execute("SELECT json FROM records WHERE tbl=? AND key=?", (table, key)).fetchone()
-        return json.loads(row[0]) if row else None
-
-    def _all(self, table):
-        return {k: json.loads(v) for k, v in self.conn.execute("SELECT key, json FROM records WHERE tbl=?", (table,))}
-
-    def _members(self, index):
-        return {r[0] for r in self.conn.execute("SELECT member FROM idx WHERE name=?", (index,))}
-
-    def meta(self):
-        rows = dict(self.conn.execute("SELECT name, value FROM meta"))
-        if not rows:
-            return {}
-        out = {k: json.loads(v) for k, v in rows.items()}
-        return out
-
-
-class SqliteStore(Store):
-    """A file (or ":memory:" for tests). One connection per thread; WAL mode, so a read
-    transaction is a snapshot while a writer commits."""
-
-    authority_id: Optional[str]
-
-    def __init__(self, path: str, authority_id: Optional[str] = None, timeout: float = 10.0):
-        self.path, self.timeout = path, timeout
-        self._local = threading.local()
-        self._memory = None
-        if path == ":memory:":                     # one shared connection (tests)
-            self._memory = self._connect()
-            self._lock = threading.Lock()
-        self._create_schema()
-        self.authority_id = authority_id
-        if authority_id:
-            self.initialize(authority_id)
-
-    _SCHEMA = """
-        CREATE TABLE IF NOT EXISTS records (tbl TEXT, key TEXT, json TEXT, PRIMARY KEY (tbl, key));
-        CREATE TABLE IF NOT EXISTS idx (name TEXT, member TEXT, PRIMARY KEY (name, member));
-        CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER, json TEXT);
-    """
-
-    def _create_schema(self):
-        """Tables and WAL mode, for a new file possibly opened by several processes at once:
-        switching the journal mode can report "locked" immediately (no busy wait) - retried
-        within the store's timeout, then Unavailable."""
-        deadline = time.monotonic() + self.timeout
-        while True:
-            try:
-                with self._conn_ctx() as c:
-                    if self.path != ":memory:":
-                        c.execute("PRAGMA journal_mode=WAL")
-                    c.execute("BEGIN IMMEDIATE")
-                    try:
-                        for stmt in filter(str.strip, self._SCHEMA.split(";")):
-                            c.execute(stmt)
-                        c.execute("COMMIT")
-                    except BaseException:
-                        c.execute("ROLLBACK")
-                        raise
-                return
-            except sqlite3.OperationalError as e:
-                if "locked" not in str(e) or time.monotonic() > deadline:
-                    raise Unavailable(f"sqlite: {e}") from e
-                time.sleep(0.02)
-
-    def _connect(self):
-        conn = sqlite3.connect(self.path, timeout=self.timeout, isolation_level=None, check_same_thread=False)
-        conn.execute(f"PRAGMA busy_timeout={int(self.timeout * 1000)}")
-        return conn
-
-    def _conn(self):
-        if self._memory is not None:
-            return self._memory
-        conn = getattr(self._local, "conn", None)
-        if conn is None:
-            conn = self._local.conn = self._connect()
-        return conn
-
-    class _Ctx:
-        def __init__(self, store):
-            self.store = store
-
-        def __enter__(self):
-            if self.store._memory is not None:
-                self.store._lock.acquire()
-            return self.store._conn()
-
-        def __exit__(self, *exc):
-            if self.store._memory is not None:
-                self.store._lock.release()
-
-    def _conn_ctx(self):
-        return self._Ctx(self)
-
-    def initialize(self, authority_id: str) -> Dict:
-        """Create the store's identity or check it - in one write-locked transaction, so two
-        processes initializing at once cannot each accept a different authority."""
-        try:
-            with self._conn_ctx() as c:
-                c.execute("BEGIN IMMEDIATE")
-                try:
-                    rows = dict(c.execute("SELECT name, value FROM meta"))
-                    if not rows:
-                        for k, v in {**_new_meta(authority_id), "revision": 0}.items():
-                            c.execute("INSERT INTO meta VALUES (?, ?)", (k, json.dumps(v)))
-                    elif json.loads(rows["authority_id"]) != authority_id:
-                        raise ValueError(f"this store belongs to authority {json.loads(rows['authority_id'])}, "
-                                         f"not {authority_id}")
-                    c.execute("COMMIT")
-                except BaseException:
-                    c.execute("ROLLBACK")
-                    raise
-        except sqlite3.Error as e:
-            raise Unavailable(f"sqlite: {e}") from e
-        self.authority_id = authority_id
-        return self.run(lambda t: t.meta())
-
-    def run(self, fn, write=False):
-        try:
-            with self._conn_ctx() as c:
-                c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                try:
-                    txn = _SqliteTxn(c, write)
-                    txn.base_revision = json.loads(c.execute("SELECT value FROM meta WHERE name='revision'")
-                                                   .fetchone()[0]) if txn.meta() else 0
-                    result = fn(txn)
-                    if write and txn.changed:
-                        rev = json.loads(c.execute("SELECT value FROM meta WHERE name='revision'").fetchone()[0]) + 1
-                        for (t, k), rec in txn._puts.items():
-                            if rec is None:
-                                c.execute("DELETE FROM records WHERE tbl=? AND key=?", (t, k))
-                            else:
-                                c.execute("INSERT OR REPLACE INTO records VALUES (?, ?, ?)", (t, k, json.dumps(rec)))
-                        for index, ops in txn._index.items():
-                            for m, added in ops.items():
-                                if added:
-                                    c.execute("INSERT OR IGNORE INTO idx VALUES (?, ?)", (index, m))
-                                else:
-                                    c.execute("DELETE FROM idx WHERE name=? AND member=?", (index, m))
-                        c.execute("UPDATE meta SET value=? WHERE name='revision'", (json.dumps(rev),))
-                        for name, value in txn._meta.items():
-                            c.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (name, json.dumps(value)))
-                        for e in txn._log:
-                            c.execute("INSERT INTO log (revision, json) VALUES (?, ?)", (rev, json.dumps({**e, "revision": rev})))
-                    c.execute("COMMIT")
-                    return result
-                except BaseException:
-                    c.execute("ROLLBACK")
-                    raise
-        except sqlite3.Error as e:
-            raise Unavailable(f"sqlite: {e}") from e
-
-    def backup(self, path: str) -> None:
-        """A consistent copy (SQLite's online backup API). Copying the database file is not
-        one: in WAL mode committed data may still be in the -wal file. Restoring a backup
-        means opening the copy and calling Authority.new_generation before it serves."""
-        try:
-            with self._conn_ctx() as c, sqlite3.connect(path) as target:
-                c.backup(target)
-        except sqlite3.Error as e:
-            raise Unavailable(f"sqlite: {e}") from e
-
-    def log_entries(self, since_revision=0):
-        with self._conn_ctx() as c:
-            return [json.loads(r[0]) for r in
-                    c.execute("SELECT json FROM log WHERE revision > ? ORDER BY seq", (since_revision,))]
-
-
 # ---------------------------------------------------------------- Redis
 
 class _RedisTxn(Txn):
@@ -389,6 +207,8 @@ class RedisStore(Store):
                     txn = _RedisTxn(pipe, self.k, write)
                     txn.base_revision = before
                     result = fn(txn)
+                    if write and txn.changed:
+                        self._check_types(pipe, txn)
                     pipe.multi()
                     if write and txn.changed:
                         # EXEC succeeds only if nothing was written since WATCH - so the new
@@ -419,6 +239,20 @@ class RedisStore(Store):
             except (redis.ConnectionError, redis.TimeoutError, redis.ResponseError) as e:
                 raise Unavailable(f"redis: {e}") from e
         raise Conflict(f"no consistent state after {self.retries} attempts")
+
+    def _check_types(self, pipe, txn: Txn) -> None:
+        """Every key the commit will write has the type Grundwerk gives it (or does not exist yet) -
+        checked inside the WATCH, before MULTI: a key written by something else with another type
+        would make a command fail inside EXEC, and EXEC does not roll back the others. Refusing
+        here keeps known damage from turning into a half-applied change."""
+        expected = {self.k.rev: "string", self.k.log: "list", self.k.meta: "hash"}
+        expected.update({self.k.table(t): "hash" for t, _ in txn._puts})
+        expected.update({self.k.index(i): "set" for i in txn._index})
+        for key, kind in expected.items():
+            got = pipe.type(key)
+            got = got.decode() if isinstance(got, bytes) else got
+            if got not in (kind, "none"):
+                raise Unavailable(f"store damaged: {key} is a {got}, not a {kind} - restore it")
 
     def log_entries(self, since_revision=0):
         out = [json.loads(v) for v in self.client.lrange(self.k.log, 0, -1)]

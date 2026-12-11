@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from grundwerk import INSTALLATION, Authority, NotAuthorized, Policy, Scope, ScopeError, SqliteStore, ids
+from grundwerk import INSTALLATION, Authority, NotAuthorized, Policy, Scope, ScopeError, ids
 from grundwerk.store import RedisStore
 
 from conftest import POLICY, redis_client
@@ -50,27 +50,6 @@ def test_p2_a_trailing_newline_is_not_a_valid_id():
     assert not ids.is_id(ids.new_id("human") + "\n")
 
 
-def test_p1_concurrent_sqlite_initialization_never_accepts_another_authority(tmp_path):
-    results, errors, a, b = [], [], ids.new_id("authority"), ids.new_id("authority")
-
-    def init(aid, path):
-        try:
-            results.append((aid, SqliteStore(path, aid).run(lambda t: t.meta())["authority_id"]))
-        except ValueError:
-            results.append((aid, "refused"))
-        except Exception as e:  # noqa: BLE001
-            errors.append(repr(e))
-    for i in range(20):
-        path = str(tmp_path / f"x{i}.db")                     # a new file each time, never deleted under open connections
-        results.clear()
-        ts = [threading.Thread(target=init, args=(x, path)) for x in (a, b)]
-        [t.start() for t in ts]
-        [t.join() for t in ts]
-        assert not errors, errors
-        assert all(got in (aid, "refused") for aid, got in results), results
-        assert sum(got == aid for aid, got in results) == 1   # exactly one authority owns the file
-
-
 def test_p0_redis_initialization_is_atomic():
     try:
         c = redis_client()
@@ -95,14 +74,13 @@ def test_p0_redis_initialization_is_atomic():
             c.delete(k)
 
 
-def test_p1_an_authority_refuses_a_store_bootstrapped_under_another_policy(tmp_path):
-    aid = ids.new_id("authority")
-    path = str(tmp_path / "x.db")
-    Authority(SqliteStore(path, aid), POLICY).bootstrap("root")
+def test_p1_an_authority_refuses_a_store_bootstrapped_under_another_policy(make_store, client):
+    store = make_store()
+    Authority(store, POLICY).bootstrap("root")
     other = Policy(administers={"admin": {"admin", "runner", "ns-admin", "viewer", "root"}},
                    bootstrap_role="admin", version="other/1")
     with pytest.raises(ValueError, match="policy"):
-        Authority(SqliteStore(path, aid), other)
+        Authority(RedisStore(client, store.authority_id), other)
 
 
 def test_redis_failure_model_a_foreign_key_is_reported_not_ignored():
@@ -124,3 +102,72 @@ def test_redis_failure_model_a_foreign_key_is_reported_not_ignored():
     finally:
         for k in c.scan_iter("{gw:" + aid + "}*"):
             c.delete(k)
+
+
+# ---------------------------------------------------------------- redis-first brief (2026-12-12)
+
+def test_known_damage_is_refused_before_anything_is_written(auth, client):
+    """A foreign-typed key among those a commit would write: refused inside the WATCH - nothing of
+    the change is applied (EXEC would not roll back the commands before the failing one)."""
+    from grundwerk.store import Unavailable
+    pid = auth.create_principal(auth.admin, "human", "x")
+    log_before = len(auth.log(auth.admin))
+    damaged = auth.store.k.index(f"grants_of:{pid}")
+    client.set(damaged, "not a set")
+    with pytest.raises(Unavailable, match="store damaged"):
+        auth.grant(auth.admin, pid, "runner", NS_A)
+    client.delete(damaged)                                                  # to read the store again
+    assert all(g["subject"] != pid for g in auth.export(auth.admin)["grants"])   # no grant record written
+    assert len(auth.log(auth.admin)) == log_before                          # no log entry, no revision
+
+
+def test_an_ambiguous_commit_is_reported_and_may_have_been_applied(auth, monkeypatch):
+    """The connection drops after EXEC was sent: Unavailable - and the change may be in. Documented:
+    re-read before retrying a non-idempotent operation."""
+    import redis
+    from grundwerk.store import Unavailable
+    real = redis.client.Pipeline.execute
+
+    def lost_reply(self, *a, **k):
+        real(self, *a, **k)                                   # EXEC reached Redis...
+        raise redis.ConnectionError("connection lost after EXEC")   # ...its reply did not reach us
+    monkeypatch.setattr(redis.client.Pipeline, "execute", lost_reply)
+    with pytest.raises(Unavailable):
+        auth.create_group(auth.admin, "maybe", "ns-a")
+    monkeypatch.setattr(redis.client.Pipeline, "execute", real)
+    assert any(g["name"] == "maybe" for g in auth.export(auth.admin)["groups"])   # it was applied
+
+
+def test_export_log_and_entity_hashes_need_an_authorized_reader(auth):
+    nsa = auth.create_principal(auth.admin, "human", "ns admin")
+    auth.grant(auth.admin, nsa, "ns-admin", NS_A)
+    _, nsa_token = auth.issue_credential(auth.admin, nsa)
+    bob = auth.create_principal(auth.admin, "human", "bob", "ns-a")
+    _, bob_token = auth.issue_credential(auth.admin, bob)
+    for token in (nsa_token, bob_token, "nonsense"):
+        with pytest.raises(NotAuthorized):
+            auth.export(token)
+        with pytest.raises(NotAuthorized):
+            auth.log(token)
+    assert auth.entity_hash(bob_token, bob) == auth.entity_hash(auth.admin, bob)   # itself, or an administrator
+    assert auth.entity_hash(nsa_token, bob)                                       # of its home namespace
+    with pytest.raises(NotAuthorized):
+        auth.entity_hash(bob_token, nsa)                                          # not someone else's
+
+
+def test_delegated_credentials_do_not_follow_later_membership_or_reactivation(auth):
+    nsa = auth.create_principal(auth.admin, "human", "ns admin")
+    auth.grant(auth.admin, nsa, "ns-admin", NS_A)
+    _, nsa_token = auth.issue_credential(auth.admin, nsa)
+    bob = auth.create_principal(nsa_token, "human", "bob", "ns-a")
+    _, delegated = auth.issue_credential(nsa_token, bob)
+    powerful = auth.create_group(auth.admin, "powerful")
+    auth.grant(auth.admin, powerful, "admin", INSTALLATION)
+    auth.add_member(auth.admin, powerful, bob)                                    # later, by the installation admin
+    assert not auth.check(delegated, INSTALLATION, {"admin"}).allowed
+    assert not auth.check(delegated, NS_A, {"admin"}).allowed
+    auth.set_status(auth.admin, bob, "disabled")
+    auth.set_status(auth.admin, bob, "active")                                    # re-activated
+    assert not auth.check(delegated, INSTALLATION, {"admin"}).allowed
+    _, own = auth.issue_credential(auth.admin, bob)                               # issued by the installation admin:
+    assert auth.check(own, INSTALLATION, {"admin"}).allowed                       # follows grants (intended)

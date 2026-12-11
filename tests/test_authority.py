@@ -6,10 +6,10 @@ import time
 
 import pytest
 
-from grundwerk import INSTALLATION, Authority, NotAuthorized, Scope, SqliteStore, ids
+from grundwerk import INSTALLATION, Authority, NotAuthorized, RedisStore, Scope, ids
 from grundwerk.store import RedisStore, Unavailable
 
-from conftest import POLICY
+from conftest import POLICY, drop, redis_client
 
 NS_A, NS_B = Scope(namespace="ns-a"), Scope(namespace="ns-b")
 
@@ -30,10 +30,10 @@ def test_bootstrap_once_and_ids_are_opaque(auth):
 
 def test_rename_keeps_the_id_and_changes_the_entity_hash(auth):
     pid, token = user(auth)
-    before = auth.entity_hash(pid)
+    before = auth.entity_hash(auth.admin, pid)
     auth.rename_principal(auth.admin, pid, "Alice B.")
     assert auth.whoami(token)["id"] == pid and auth.whoami(token)["label"] == "Alice B."
-    assert auth.entity_hash(pid) != before
+    assert auth.entity_hash(auth.admin, pid) != before
 
 
 def test_kinds_are_explicit(auth):
@@ -44,21 +44,20 @@ def test_kinds_are_explicit(auth):
         auth.create_principal(auth.admin, "run", "a run")      # runs are derived, never accounts
 
 
-def test_ids_survive_a_restart(tmp_path):
-    aid = ids.new_id("authority")
-    path = str(tmp_path / "x.db")
-    a = Authority(SqliteStore(path, aid), POLICY)
+def test_ids_survive_a_reconnect(make_store):
+    store = make_store()
+    a = Authority(store, POLICY)
     admin_id, admin = a.bootstrap("root")
-    b = Authority(SqliteStore(path, aid), POLICY)             # reopened
+    b = Authority(RedisStore(redis_client(), store.authority_id), POLICY)     # a new connection
     assert b.whoami(admin)["id"] == admin_id
     assert b.check(admin, NS_A, {"admin"}).allowed
 
 
-def test_a_store_refuses_another_authority(tmp_path):
-    path = str(tmp_path / "x.db")
-    SqliteStore(path, ids.new_id("authority"))
+def test_a_store_with_foreign_meta_is_refused(client, make_store):
+    store = make_store()
+    client.hset(store.k.meta, "authority_id", '"auth_0000000000000000"')
     with pytest.raises(ValueError, match="belongs to authority"):
-        SqliteStore(path, ids.new_id("authority"))
+        RedisStore(client, store.authority_id)
 
 
 # ---------------------------------------------------------------- credentials
@@ -85,10 +84,9 @@ def test_revocation_is_per_credential_and_rotation_keeps_the_principal(auth):
     assert d.allowed and d.principal["id"] == pid
 
 
-def test_expiry():
+def test_expiry(make_store):
     clock = [1000.0]
-    from grundwerk import SqliteStore as S
-    a = Authority(S(":memory:", ids.new_id("authority")), POLICY, clock=lambda: clock[0])
+    a = Authority(make_store(), POLICY, clock=lambda: clock[0])
     _, admin = a.bootstrap("root")
     pid = a.create_principal(admin, "service", "svc")
     a.grant(admin, pid, "runner", NS_A)
@@ -182,11 +180,11 @@ def test_no_escalation_through_membership_credentials_or_reenabling(auth, ns_adm
 
 def test_a_refused_operation_changes_nothing(auth, ns_admin):
     _, nsa = ns_admin
-    before = auth.export(), len(auth.log())
+    before = auth.export(auth.admin), len(auth.log(auth.admin))
     with pytest.raises(NotAuthorized) as e:
         auth.grant(nsa, auth.admin_id, "admin", INSTALLATION)
     assert e.value.decision.outcome == "denied"
-    assert (auth.export(), len(auth.log())) == before
+    assert (auth.export(auth.admin), len(auth.log(auth.admin))) == before
 
 
 # ---------------------------------------------------------------- decisions as evidence
@@ -198,7 +196,7 @@ def test_a_decision_names_the_state_it_used(auth):
     assert d.principal == {"authority_id": auth.authority_id, "id": pid, "kind": "human"}
     assert d.matched_grants == [g] and d.matched_roles == ["runner"] and d.policy_version == "test-roles/1"
     assert set(d.store) == {"authority_id", "store_id", "generation", "revision"}
-    assert d.store["revision"] == auth.log()[-1]["revision"]
+    assert d.store["revision"] == auth.log(auth.admin)[-1]["revision"]
     assert d.decision_hash.startswith("sha256:")
     later = auth.check(token, NS_A, {"runner", "admin"})
     assert later.decision_hash != d.decision_hash or later.at == d.at
@@ -208,16 +206,16 @@ def test_no_secret_in_decisions_log_or_export(auth):
     pid, token = user(auth)
     auth.grant(auth.admin, pid, "runner", NS_A)
     secret = token.split(".")[2]
-    texts = [json.dumps(auth.check(token, NS_A, {"runner"}).to_dict()), json.dumps(auth.log()),
-             json.dumps(auth.export())]
+    texts = [json.dumps(auth.check(token, NS_A, {"runner"}).to_dict()), json.dumps(auth.log(auth.admin)),
+             json.dumps(auth.export(auth.admin))]
     assert not any(secret in t or token in t or auth.admin in t for t in texts)
-    assert all("verifier" not in c for c in auth.export()["credentials"])
+    assert all("verifier" not in c for c in auth.export(auth.admin)["credentials"])
 
 
 def test_every_change_is_logged_with_its_revision(auth):
     pid, _ = user(auth)
     auth.grant(auth.admin, pid, "runner", NS_A)
-    log = auth.log()
+    log = auth.log(auth.admin)
     assert [e["op"] for e in log] == ["bootstrap", "principal.create", "credential.issue", "grant.create"]
     assert [e["revision"] for e in log] == [1, 2, 3, 4]
     assert all(e["actor"] in (None, auth.admin_id) for e in log)
@@ -233,7 +231,7 @@ def test_an_unavailable_store_never_allows(auth, monkeypatch):
     assert d.outcome == "unavailable" and not d.allowed
 
 
-def test_an_unreachable_redis_is_unavailable_not_allowed():
+def test_an_unreachable_redis_is_unavailable_not_allowed():  # noqa: D103
     import redis
     with pytest.raises(Unavailable):
         RedisStore(redis.Redis(host="127.0.0.1", port=1, socket_connect_timeout=0.5), ids.new_id("authority"))
@@ -249,19 +247,28 @@ def test_two_authorities_never_mix(make_store):
     assert a.check(ta, NS_A, {"admin"}).principal["authority_id"] == a.authority_id
 
 
-def test_a_restored_backup_gets_a_new_generation(tmp_path):
-    aid = ids.new_id("authority")
-    path, backup = str(tmp_path / "live.db"), str(tmp_path / "backup.db")
-    live = SqliteStore(path, aid)
-    a = Authority(live, POLICY)
+def restore_copy(src, dst, aid):
+    """A restored backup of one authority: its keys as they were, in another database."""
+    for k in src.scan_iter("{gw:" + aid + "}*"):
+        dst.restore(k, 0, src.dump(k), replace=True)
+
+
+def test_a_restored_backup_gets_a_new_generation(make_store, client):
+    store = make_store()
+    aid = store.authority_id
+    a = Authority(store, POLICY)
     _, admin = a.bootstrap("root")
-    live.backup(backup)                                              # a consistent copy (not a file copy)
-    before_restore = a.check(admin, NS_A, {"admin"}).store          # revision 1, generation g0
-    restored = Authority(SqliteStore(backup, aid), POLICY)           # the same authority, rolled back
-    assert restored.check(admin, NS_A, {"admin"}).store == before_restore   # indistinguishable - hence:
-    gen = restored.new_generation(admin)
-    after = restored.check(admin, NS_A, {"admin"}).store
-    assert after["generation"] == gen != before_restore["generation"] and after["authority_id"] == aid
+    other = redis_client(db=14)
+    try:
+        restore_copy(client, other, aid)                                 # the backup, restored elsewhere
+        before = a.check(admin, NS_A, {"admin"}).store
+        restored = Authority(RedisStore(other, aid), POLICY)
+        assert restored.check(admin, NS_A, {"admin"}).store == before    # indistinguishable - hence:
+        gen = restored.new_generation(admin)
+        after = restored.check(admin, NS_A, {"admin"}).store
+        assert after["generation"] == gen != before["generation"] and after["authority_id"] == aid
+    finally:
+        drop(other, aid)
 
 
 def test_concurrent_changes_give_decisions_consistent_with_one_revision(make_store):
@@ -297,7 +304,7 @@ def test_concurrent_changes_give_decisions_consistent_with_one_revision(make_sto
     assert not errors
     member_at = {}
     member = False
-    for e in a.log():
+    for e in a.log(admin):
         if e["op"] == "group.add_member":
             member = True
         elif e["op"] == "group.remove_member":
@@ -310,15 +317,3 @@ def test_concurrent_changes_give_decisions_consistent_with_one_revision(make_sto
         return member_at[last]
     assert decisions and all(d.allowed == held(d.store["revision"]) for d in decisions)
     assert {d.allowed for d in decisions} == {True, False}
-
-
-def test_a_file_copy_of_a_live_sqlite_store_is_not_a_backup(tmp_path):
-    """Documents why backup() exists: in WAL mode a plain copy can miss committed data."""
-    import shutil
-    aid = ids.new_id("authority")
-    path = str(tmp_path / "live.db")
-    live = SqliteStore(path, aid)
-    Authority(live, POLICY).bootstrap("root")
-    shutil.copy(path, str(tmp_path / "copy.db"))
-    copy = SqliteStore(str(tmp_path / "copy.db"), aid)
-    assert copy.run(lambda t: t.all("principals")) == {}                # the committed principal is missing

@@ -1,11 +1,11 @@
-"""Every authority test runs on both stores: SQLite (a file - WAL, separate connections per
-thread, as in use) and Redis (a real server: GRUNDWERK_TEST_REDIS, default
-redis://127.0.0.1:6396/15; skipped when unreachable - no network beyond localhost)."""
+"""Tests run against a real Redis (GRUNDWERK_TEST_REDIS, default redis://127.0.0.1:6396/15 - a
+local test instance, never Gleitzeit's; skipped when unreachable - no network beyond localhost).
+Each test's authorities are deleted afterwards."""
 import os
 
 import pytest
 
-from grundwerk import Authority, Policy, RedisStore, SqliteStore, ids
+from grundwerk import Authority, Policy, RedisStore, ids
 
 REDIS_URL = os.environ.get("GRUNDWERK_TEST_REDIS", "redis://127.0.0.1:6396/15")
 
@@ -14,33 +14,39 @@ POLICY = Policy(administers={"admin": {"admin", "ns-admin", "runner", "viewer"},
                 bootstrap_role="admin", version="test-roles/1")
 
 
-def redis_client():
+def redis_client(db=None):
     import redis
-    c = redis.Redis.from_url(REDIS_URL, socket_timeout=5)
+    url = REDIS_URL if db is None else REDIS_URL.rsplit("/", 1)[0] + f"/{db}"
+    c = redis.Redis.from_url(url, socket_timeout=5)
     c.ping()
     return c
 
 
-@pytest.fixture(params=["sqlite", "redis"])
-def make_store(request, tmp_path):
-    """make_store(authority_id=None) -> a fresh, initialized store of the parametrized backend."""
+def drop(client, aid):
+    for k in client.scan_iter("{gw:" + aid + "}*"):
+        client.delete(k)
+
+
+@pytest.fixture
+def client():
+    try:
+        return redis_client()
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"no test Redis at {REDIS_URL}: {e}")
+
+
+@pytest.fixture
+def make_store(client):
+    """make_store(authority_id=None) -> a fresh, initialized store; its keys deleted afterwards."""
     made = []
 
-    def make(authority_id=None, path=None):
+    def make(authority_id=None, on=None):
         aid = authority_id or ids.new_id("authority")
-        if request.param == "sqlite":
-            return SqliteStore(str(path or tmp_path / f"{aid}.db"), aid)
-        try:
-            c = redis_client()
-        except Exception as e:  # noqa: BLE001
-            pytest.skip(f"no test Redis at {REDIS_URL}: {e}")
-        made.append((c, aid))
-        return RedisStore(c, aid)
-    make.backend = request.param
+        made.append((on or client, aid))
+        return RedisStore(on or client, aid)
     yield make
     for c, aid in made:
-        for k in c.scan_iter("{gw:" + aid + "}*"):
-            c.delete(k)
+        drop(c, aid)
 
 
 @pytest.fixture

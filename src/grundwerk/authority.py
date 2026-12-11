@@ -1,7 +1,7 @@
 """An identity authority: principals, credentials, groups and grants, and the decisions
 made from them.
 
-    store = SqliteStore("identity.db")              # or RedisStore(client, authority_id)
+    store = RedisStore(redis.Redis.from_url(url), authority_id)   # Grundwerk's own Redis
     auth = Authority(store, policy)                 # policy: which roles administer, and what
     admin_id, token = auth.bootstrap("Leif")        # once: the first principal, installation admin
     d = auth.check(token, Scope(namespace="research"), {"runner", "admin"})
@@ -238,6 +238,29 @@ class Authority:
     def _admin_scopes(self, txn: Txn, cred: Dict, p: Dict) -> List[Tuple[Scope, Set[str]]]:
         return [(g["usable_scope"], set(self.policy.administers[g["role"]]))
                 for g in self._usable(txn, cred, p) if g["role"] in self.policy.administers]
+
+    def _reader(self, actor_token: str, fn: Callable):
+        """A read that needs an authenticated actor: fn(txn, actor, can_administer, refuse) in one
+        read transaction. Library methods are not network endpoints - but they are written as if
+        they were: nothing reads identity state without saying who reads it."""
+        def tx(txn):
+            cred, p, why = self._authenticate(txn, actor_token)
+            if not p:
+                raise NotAuthorized(self._seal(Decision("unauthenticated", why, {}, [], at=self.clock(),
+                                                        store=self._store_identity(txn))))
+            admin = self._admin_scopes(txn, cred, p)
+
+            def can_administer(scope: Scope) -> bool:
+                return any(s.contains(scope) for s, _ in admin)
+
+            def refuse(reason: str):
+                raise NotAuthorized(self._seal(Decision(
+                    "denied", reason, {}, [], principal={"authority_id": self.authority_id, "id": p["id"],
+                                                          "kind": p["kind"]},
+                    store=self._store_identity(txn), policy_version=self.policy.version,
+                    policy_digest=self.policy.digest, at=self.clock())))
+            return fn(txn, p, can_administer, refuse)
+        return self.store.run(tx)
 
     def _admin(self, actor_token: str, op: str, fn: Callable, target_for_log: str = ""):
         """Run an administrative operation: authenticate the actor and apply fn(txn, actor,
@@ -479,17 +502,21 @@ class Authority:
     def _public(p: Dict) -> Dict:
         return {k: p[k] for k in ("id", "kind", "label", "status", "namespace", "created_at")}
 
-    def entity_hash(self, principal_id: str) -> str:
+    def entity_hash(self, actor: str, principal_id: str) -> str:
         """The hash of a principal's public record (a version, not an identity: a rename
-        changes it, the id never)."""
-        p = self.store.run(lambda txn: txn.get("principals", principal_id))
-        if not p:
-            raise KeyError(principal_id)
-        return hashing.digest("grundwerk:principal:v1", {"authority_id": self.authority_id, **self._public(p)})
+        changes it, the id never) - for the principal itself or an administrator of its home."""
+        def read(txn, p, can_administer, refuse):
+            q = txn.get("principals", principal_id) or refuse("no such principal")
+            if q["id"] != p["id"] and not can_administer(self._home(q)):
+                refuse("may not read this principal")
+            return hashing.digest("grundwerk:principal:v1", {"authority_id": self.authority_id, **self._public(q)})
+        return self._reader(actor, read)
 
-    def export(self) -> Dict:
-        """Everything except secrets: no verifiers, no tokens."""
-        def read(txn):
+    def export(self, actor: str) -> Dict:
+        """Everything except secrets (no verifiers, no tokens) - installation administrators only."""
+        def read(txn, p, can_administer, refuse):
+            if not can_administer(INSTALLATION):
+                refuse("the export is for installation administrators")
             groups = txn.all("groups")
             return {
                 "authority": self._store_identity(txn),
@@ -500,7 +527,12 @@ class Authority:
                 "credentials": sorted(({k: v for k, v in c.items() if k != "verifier"}
                                        for c in txn.all("credentials").values()), key=lambda x: x["id"]),
             }
-        return self.store.run(read)
+        return self._reader(actor, read)
 
-    def log(self, since_revision: int = 0) -> List[Dict]:
+    def log(self, actor: str, since_revision: int = 0) -> List[Dict]:
+        """The administrative log - installation administrators only."""
+        def read(txn, p, can_administer, refuse):
+            if not can_administer(INSTALLATION):
+                refuse("the log is for installation administrators")
+        self._reader(actor, read)
         return self.store.log_entries(since_revision)
