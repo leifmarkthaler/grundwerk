@@ -28,10 +28,12 @@ Rules (docs/design/identity-worker-pools-review.md, distributed-resources-review
   log, a decision or an export."""
 import hashlib
 import hmac
+import math
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
+from types import MappingProxyType
+from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
 
 from . import hashing, ids
 from .scope import INSTALLATION, Scope
@@ -47,14 +49,36 @@ class Policy:
     application (Gleitzeit's role table); role names are opaque to Grundwerk.
 
         Policy(administers={"admin": {"admin", "runner", "viewer"}, "ns-admin": {"runner", "viewer"}},
-               bootstrap_role="admin", version="gleitzeit-roles/1")"""
-    administers: Dict[str, Set[str]]
+               bootstrap_role="admin", version="gleitzeit-roles/1")
+
+    Immutable (read-only mapping of frozensets) and bound to its store at bootstrap by its
+    digest: an authority refuses to open a store under a different policy - changing what
+    roles may grant is a deliberate migration, never a silent widening."""
+    administers: Mapping[str, FrozenSet[str]]
     bootstrap_role: str
     version: str
 
     def __post_init__(self):
+        frozen = MappingProxyType({str(r): frozenset(map(str, g)) for r, g in dict(self.administers).items()})
+        object.__setattr__(self, "administers", frozen)
         if self.bootstrap_role not in self.administers:
             raise ValueError("bootstrap_role must be an administering role")
+
+    def to_dict(self) -> Dict:
+        return {"administers": {r: sorted(g) for r, g in sorted(self.administers.items())},
+                "bootstrap_role": self.bootstrap_role, "version": self.version}
+
+    @classmethod
+    def from_dict(cls, d: Dict) -> "Policy":
+        return cls(administers=d["administers"], bootstrap_role=d["bootstrap_role"], version=d["version"])
+
+    @property
+    def digest(self) -> str:
+        return hashing.digest("grundwerk:policy:v1", self.to_dict())
+
+    @property
+    def roles(self) -> FrozenSet[str]:
+        return frozenset(self.administers) | frozenset(r for g in self.administers.values() for r in g)
 
 
 @dataclass
@@ -68,6 +92,7 @@ class Decision:
     matched_roles: List[str] = field(default_factory=list)
     store: Optional[Dict] = None                   # {authority_id, store_id, generation, revision}
     policy_version: Optional[str] = None
+    policy_digest: Optional[str] = None
     at: float = 0.0
     decision_hash: Optional[str] = None
 
@@ -104,6 +129,10 @@ class Authority:
             raise ValueError("the store must be initialized with its authority id")
         self.store, self.policy, self.clock = store, policy, clock
         self.authority_id = store.authority_id
+        bound = store.run(lambda txn: txn.meta().get("policy_digest"))
+        if bound is not None and bound != policy.digest:
+            raise ValueError(f"this store was bootstrapped under another policy ({bound}); changing the policy "
+                             f"is a migration, not a new Authority(...)")
 
     # ------------------------------------------------------------ reading state in a transaction
 
@@ -142,7 +171,8 @@ class Authority:
 
     def _decide(self, txn: Txn, token: str, scope: Scope, roles: Set[str]) -> Decision:
         d = Decision(outcome="denied", reason="", scope=scope.to_dict(), roles_asked=sorted(roles),
-                     store=self._store_identity(txn), policy_version=self.policy.version, at=self.clock())
+                     store=self._store_identity(txn), policy_version=self.policy.version,
+                     policy_digest=self.policy.digest, at=self.clock())
         cred, p, why = self._authenticate(txn, token)
         if not p:
             d.outcome, d.reason = "unauthenticated", why
@@ -152,8 +182,8 @@ class Authority:
         if not permitted.contains(scope):
             d.reason = f"the credential is limited to {permitted}"
             return self._seal(d)
-        matched = [g for g in self._grants_of(txn, p["id"])
-                   if g["role"] in roles and Scope.from_dict(g["scope"]).contains(scope)]
+        matched = [g for g in self._usable(txn, cred, p)
+                   if g["role"] in roles and g["usable_scope"].contains(scope)]
         if matched:
             d.outcome, d.reason = "allowed", "granted"
             d.matched_grants = sorted(g["id"] for g in matched)
@@ -189,16 +219,25 @@ class Authority:
 
     # ------------------------------------------------------------ administration
 
-    def _admin_scopes(self, txn: Txn, cred: Dict, p: Dict) -> List[Tuple[Scope, Set[str]]]:
+    def _usable(self, txn: Txn, cred: Dict, p: Dict) -> List[Dict]:
+        """The principal's grants as usable through this credential: within the credential's
+        permitted scope and its delegation ceiling - fixed when it was issued (the issuer's
+        administering scopes and grantable roles), so a credential never carries privileges
+        its issuer could not have given, even ones granted to the principal later."""
         permitted = Scope.from_dict(cred.get("scope"))
+        ceiling = [(Scope.from_dict(c["scope"]), set(c["roles"])) for c in cred["ceiling"]]
         out = []
         for g in self._grants_of(txn, p["id"]):
-            s = Scope.from_dict(g["scope"])
-            if g["role"] in self.policy.administers and permitted.contains(s):
-                out.append((s, set(self.policy.administers[g["role"]])))
-            elif g["role"] in self.policy.administers and s.contains(permitted):
-                out.append((permitted, set(self.policy.administers[g["role"]])))
+            s = Scope.from_dict(g["scope"]).intersect(permitted)
+            for cs, croles in ceiling:
+                inside = s.intersect(cs) if s is not None else None
+                if inside is not None and g["role"] in croles:
+                    out.append({**g, "usable_scope": inside})
         return out
+
+    def _admin_scopes(self, txn: Txn, cred: Dict, p: Dict) -> List[Tuple[Scope, Set[str]]]:
+        return [(g["usable_scope"], set(self.policy.administers[g["role"]]))
+                for g in self._usable(txn, cred, p) if g["role"] in self.policy.administers]
 
     def _admin(self, actor_token: str, op: str, fn: Callable, target_for_log: str = ""):
         """Run an administrative operation: authenticate the actor and apply fn(txn, actor,
@@ -220,11 +259,13 @@ class Authority:
                 raise NotAuthorized(self._seal(Decision(
                     "denied", reason, {}, [], principal={"authority_id": self.authority_id, "id": p["id"],
                                                           "kind": p["kind"]},
-                    store=self._store_identity(txn), policy_version=self.policy.version, at=self.clock())))
+                    store=self._store_identity(txn), policy_version=self.policy.version,
+                    policy_digest=self.policy.digest, at=self.clock())))
 
+            txn.actor_admin = admin
             result, details = fn(txn, p, can_administer, can_grant, refuse)
             txn.log({"at": self.clock(), "actor": p["id"], "op": op, "target": details.pop("target", target_for_log),
-                     "details": details, "policy_version": self.policy.version})
+                     "details": details, "policy_version": self.policy.version, "policy_digest": self.policy.digest})
             return result
         return self.store.run(tx, write=True)
 
@@ -234,12 +275,15 @@ class Authority:
         def tx(txn):
             if txn.all("principals"):
                 raise ValueError("already bootstrapped")
+            txn.set_meta("policy", self.policy.to_dict())
+            txn.set_meta("policy_digest", self.policy.digest)
             pid = self._new_principal(txn, kind, label, None, "bootstrap")
             self._new_grant(txn, pid, self.policy.bootstrap_role, INSTALLATION, "bootstrap")
-            cid, token = self._new_credential(txn, pid, None, None, "bootstrap")
+            cid, token = self._new_credential(txn, pid, None, None, "bootstrap",
+                                              ceiling=[(INSTALLATION, set(self.policy.roles))])
             txn.log({"at": self.clock(), "actor": None, "op": "bootstrap", "target": pid,
                      "details": {"role": self.policy.bootstrap_role, "credential": cid},
-                     "policy_version": self.policy.version})
+                     "policy_version": self.policy.version, "policy_digest": self.policy.digest})
             return pid, token
         return self.store.run(tx, write=True)
 
@@ -260,11 +304,15 @@ class Authority:
         txn.index_add(f"grants_of:{subject}", gid)
         return gid
 
-    def _new_credential(self, txn, principal_id, scope: Optional[Scope], expires_at, created_by) -> Tuple[str, str]:
+    def _new_credential(self, txn, principal_id, scope: Optional[Scope], expires_at, created_by,
+                        ceiling: List[Tuple[Scope, Set[str]]]) -> Tuple[str, str]:
         cid = ids.new_id("credential")
         secret = secrets.token_urlsafe(32)
+        limit = scope or INSTALLATION
+        bounded = [{"scope": inside.to_dict(), "roles": sorted(roles)}
+                   for s, roles in ceiling for inside in [s.intersect(limit)] if inside is not None and roles]
         txn.put("credentials", cid, {"id": cid, "principal_id": principal_id, "verifier": _verifier(secret),
-                                     "scope": (scope or INSTALLATION).to_dict(), "created_at": self.clock(),
+                                     "scope": limit.to_dict(), "ceiling": bounded, "created_at": self.clock(),
                                      "created_by": created_by, "expires_at": expires_at, "revoked_at": None})
         txn.index_add(f"credentials_of:{principal_id}", cid)
         return cid, f"{TOKEN_PREFIX}.{cid}.{secret}"
@@ -317,6 +365,9 @@ class Authority:
         unchanged. Issuing one is acting as that principal: the actor must be able to grant
         everything the principal holds within the credential's scope."""
         limit = scope or INSTALLATION
+        if expires_in is not None and (not isinstance(expires_in, (int, float)) or isinstance(expires_in, bool)
+                                       or not math.isfinite(expires_in) or expires_in <= 0):
+            raise ValueError(f"expires_in {expires_in!r}: a finite number of seconds above 0, or None")
 
         def op(txn, p, can_administer, can_grant, refuse):
             q = txn.get("principals", principal_id) or refuse("no such principal")
@@ -327,8 +378,9 @@ class Authority:
                 inside = limit if gs.contains(limit) else gs if limit.contains(gs) else None
                 if inside is not None and not can_grant(g["role"], inside):
                     refuse(f"the credential would carry {g['role']} on {inside}")
-            expires_at = self.clock() + expires_in if expires_in else None
-            cid, token = self._new_credential(txn, principal_id, scope, expires_at, p["id"])
+            expires_at = self.clock() + expires_in if expires_in is not None else None
+            cid, token = self._new_credential(txn, principal_id, scope, expires_at, p["id"],
+                                              ceiling=txn.actor_admin)
             return (cid, token), {"target": principal_id, "credential": cid, "scope": limit.to_dict(),
                                   "expires_at": expires_at}
         return self._admin(actor, "credential.issue", op)

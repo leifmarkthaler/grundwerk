@@ -31,7 +31,7 @@ class Scope:
     def __post_init__(self):
         for field in ("namespace", "node", "kind", "id"):
             v = getattr(self, field)
-            if v is not None and (not isinstance(v, str) or not _NAME.match(v)):
+            if v is not None and (not isinstance(v, str) or not _NAME.fullmatch(v)):
                 raise ScopeError(f"scope {field} {v!r}: lowercase letters, digits, '.', '_', '-' (max 64)")
         if self.namespace and self.node:
             raise ScopeError("a scope is in a namespace or on a node, not both")
@@ -58,6 +58,15 @@ class Scope:
         if self.level == "node":
             return other.node == self.node
         return False                                   # a resource contains only itself
+
+    def intersect(self, other: "Scope") -> Optional["Scope"]:
+        """The scope both contain, or None (containment is a tree: one contains the other or
+        they are disjoint)."""
+        if self.contains(other):
+            return other
+        if other.contains(self):
+            return self
+        return None
 
     def to_dict(self) -> Dict[str, str]:
         return {k: v for k, v in (("namespace", self.namespace), ("node", self.node), ("kind", self.kind),

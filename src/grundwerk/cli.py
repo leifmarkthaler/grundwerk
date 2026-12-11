@@ -7,8 +7,11 @@
     grundwerk backup identity.db copy.db             # a consistent copy
     grundwerk new-generation identity.db             # after restoring a backup, before it serves
 
-The policy (which roles administer what) belongs to the application; this command line
-uses a generic one: `admin` administers everything, `ns-admin` grants `runner`/`viewer`.
+The policy (which roles administer what) belongs to the application and is bound to the
+store at bootstrap: every later command uses the store's own policy. `bootstrap --policy
+policy.json` sets it ({"administers": {role: [grantable roles]}, "bootstrap_role": ...,
+"version": ...}); without, a generic one (`admin` administers everything, `ns-admin`
+grants `runner`/`viewer`).
 Tokens are read from GRUNDWERK_TOKEN, never from arguments (they would land in shell history)."""
 import argparse
 import json
@@ -25,14 +28,15 @@ GENERIC = Policy(administers={"admin": {"admin", "ns-admin", "runner", "viewer"}
                  bootstrap_role="admin", version="grundwerk-generic/1")
 
 
-def _open(path: str) -> Authority:
+def _open(path: str, policy: Policy = None) -> Authority:
     if not os.path.exists(path):
         sys.exit(f"{path}: no such store - grundwerk init {path}")
     with sqlite3.connect(path) as c:
-        row = c.execute("SELECT value FROM meta WHERE name='authority_id'").fetchone()
-    if not row:
+        meta = dict(c.execute("SELECT name, value FROM meta"))
+    if "authority_id" not in meta:
         sys.exit(f"{path}: not a grundwerk store")
-    return Authority(SqliteStore(path, json.loads(row[0])), GENERIC)
+    bound = Policy.from_dict(json.loads(meta["policy"])) if "policy" in meta else None
+    return Authority(SqliteStore(path, json.loads(meta["authority_id"])), bound or policy or GENERIC)
 
 
 def _token() -> str:
@@ -49,6 +53,7 @@ def main(argv=None) -> int:
     b = sub.add_parser("bootstrap")
     b.add_argument("store")
     b.add_argument("label")
+    b.add_argument("--policy", help="the application's policy as JSON (default: a generic one)")
     c = sub.add_parser("check")
     c.add_argument("store")
     c.add_argument("--namespace")
@@ -70,7 +75,8 @@ def main(argv=None) -> int:
         SqliteStore(a.store, aid)
         print(aid)
     elif a.cmd == "bootstrap":
-        pid, token = _open(a.store).bootstrap(a.label)
+        policy = Policy.from_dict(json.load(open(a.policy))) if a.policy else None
+        pid, token = _open(a.store, policy).bootstrap(a.label)
         print(json.dumps({"principal": pid, "token": token, "note": "shown once - store it now"}, indent=1))
     elif a.cmd == "check":
         d = _open(a.store).check(_token(), Scope(namespace=a.namespace, node=a.node, kind=a.kind, id=a.id), a.role)

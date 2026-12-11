@@ -25,7 +25,7 @@ d.allowed, d.principal, d.matched_grants, d.store, d.decision_hash
 | Record | What it is |
 |---|---|
 | Principal | `human`, `service` or `worker`; an opaque immutable id (`hum_…`, `svc_…`, `wkr_…`), a label, a status, an optional owning namespace. Renaming changes the label, never the id. Runs are not principals - an application derives them |
-| Credential | a token `gw.<credential id>.<secret>`, shown once; stored as a SHA-256 verifier. Optional expiry; a permitted scope that can be narrower than the principal's grants; revoked independently. Rotation: issue a new one, revoke the old - the principal stays |
+| Credential | a token `gw.<credential id>.<secret>`, shown once; stored as a SHA-256 verifier. Optional expiry (finite, above 0); a permitted scope that can be narrower than the principal's grants; a **delegation ceiling** fixed at issue; revoked independently. Rotation: issue a new one, revoke the old - the principal stays |
 | Group | members of any kind, several memberships per principal, a name unique within its namespace. Membership alone grants nothing |
 | Grant | a role (an opaque name - the application defines what it permits) on a scope, to a principal or a group |
 | Scope | the installation; a namespace; a resource in a namespace (`kind`, `id`); a node; a resource on a node. Containment is structural: `ns-a` does not contain `ns-ab`, namespaces and nodes never contain each other |
@@ -38,8 +38,14 @@ permitted scope contains it too. Otherwise **denied**; **unauthenticated** for a
 expired or revoked credential or a disabled principal; **unavailable** when the store fails - never
 allowed then. There is no verdict cache.
 
+A credential never carries more than its issuer could give: at issue it records the issuer's
+administering scopes and grantable roles (narrowed to the credential's scope) as its ceiling, and a
+grant counts through that credential only within it - for checks and administration alike. A
+namespace administrator who issued Bob's credential cannot use it with privileges an installation
+administrator gives Bob later; Bob gets a new credential for those.
+
 A decision is evidence: the principal `(authority_id, id, kind)`, the matched grants and roles, the
-application's policy version and the state it used - `(authority_id, store_id, generation,
+application's policy version and digest, and the state it used - `(authority_id, store_id, generation,
 revision)` - with a hash over all of it. Credential, principal, memberships and grants are read in
 one consistent transaction: a decision never mixes two states (tested under concurrent changes,
 and shown to fail when the consistency check is removed).
@@ -53,6 +59,13 @@ and the effect must not exceed what that role may grant. This applies equally to
 (a group's grants pass to the member), issuing a credential (it acts as its principal) and
 re-enabling a principal (its grants return). A refused change leaves no trace but the refusal.
 
+## The policy
+
+The application's `Policy` (which roles administer, and what each may grant) is immutable and bound
+to the store at bootstrap by its digest. An authority refuses to open the store under another policy,
+and the command line always uses the store's own - changing what roles may grant is a deliberate
+migration, never a silent widening.
+
 ## What is not guaranteed
 
 - **Check and use are not one transaction.** An application acts after the decision; a revocation
@@ -60,6 +73,10 @@ re-enabling a principal (its grants return). A refused change leaves no trace bu
   record the decision's revision.
 - **Whoever can write the store is all-powerful** - Redis or the SQLite file are infrastructure, not
   users' to reach. The log is a record, not a signature.
+- **Redis has no rollback.** MULTI/EXEC is atomic against concurrent clients, but a command that fails
+  inside it (possible only if something else wrote one of the authority's keys with another type) does
+  not undo the others. Such a failure is reported as unavailable, never ignored; the store must then
+  be restored. Keep an authority's keys (`{gw:<authority>}:*`) to Grundwerk alone.
 - **Rollback is invisible to a revision alone.** After restoring a backup call `new_generation`
   before the authority serves. Back up SQLite with `SqliteStore.backup` (or `grundwerk backup`): a
   copy of the database file can miss committed data held in the WAL file (tested).

@@ -18,4 +18,18 @@ Milestone A - the identity core (`docs/identity.md`):
 - `new_generation` after a restore; entity hashes of principals; an export without secrets.
 - `grundwerk` command line for a SQLite authority.
 
+Hardening after review (ChatGPT, of 78c974b - every finding written as a test that failed first):
+
+- **Delegation ceiling** (P0): a credential records its issuer's administering scopes and grantable
+  roles; grants count only within it - a credential no longer inherits privileges given to its
+  principal after issue.
+- **Atomic initialization** of a Redis store (one script) and of a SQLite store (one write-locked
+  transaction; setup of a new file retried when contended) - never two identities, never another
+  authority accepted (P0, P1).
+- **The policy is immutable and bound** to the store by its digest; decisions and log entries carry
+  it; the command line uses the store's policy (P1).
+- Expiry must be finite and above 0 - `expires_in=0` created a credential that never expired (P1).
+- Scopes and ids reject trailing newlines (`fullmatch`) (P2).
+- Redis failure model documented and tested: an error inside EXEC is reported, not ignored.
+
 Milestone B (node registry over HTTPS, `grundwerk[node]`) follows.

@@ -10,7 +10,11 @@ e.g. Gleitzeit's instance). One interface, one consistency rule:
   a transaction WATCHes the revision, reads, and commits (or, for a read, only
   validates) - if anything was written meanwhile EXEC fails and fn runs again. Every
   key of an authority shares one hash slot ({gw:<authority>}), so this holds on
-  Redis Cluster too.
+  Redis Cluster too. The limit: MULTI/EXEC is atomic against concurrent clients, not
+  against a command failing inside EXEC (Redis has no rollback) - which happens only
+  if something else wrote a key of this authority with another type. Such an error is
+  reported as Unavailable, never ignored; the store is then damaged and must be
+  restored. Keep an authority's keys to Grundwerk alone.
 
 The logic lives in authority.py once, over this interface - the two backends cannot
 diverge in what they decide (tests run the same suite on both).
@@ -102,7 +106,7 @@ class Txn:
 
     def set_meta(self, name: str, value: Any) -> None:
         self._need_write()
-        if name not in ("generation",):
+        if name not in ("generation", "policy", "policy_digest"):
             raise ValueError(f"meta {name!r} is not changeable")
         self._meta[name] = value
 
@@ -168,21 +172,45 @@ class SqliteStore(Store):
         if path == ":memory:":                     # one shared connection (tests)
             self._memory = self._connect()
             self._lock = threading.Lock()
-        with self._conn_ctx() as c:
-            c.executescript("""
-                CREATE TABLE IF NOT EXISTS records (tbl TEXT, key TEXT, json TEXT, PRIMARY KEY (tbl, key));
-                CREATE TABLE IF NOT EXISTS idx (name TEXT, member TEXT, PRIMARY KEY (name, member));
-                CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT);
-                CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER, json TEXT);
-            """)
+        self._create_schema()
         self.authority_id = authority_id
         if authority_id:
             self.initialize(authority_id)
 
+    _SCHEMA = """
+        CREATE TABLE IF NOT EXISTS records (tbl TEXT, key TEXT, json TEXT, PRIMARY KEY (tbl, key));
+        CREATE TABLE IF NOT EXISTS idx (name TEXT, member TEXT, PRIMARY KEY (name, member));
+        CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER, json TEXT);
+    """
+
+    def _create_schema(self):
+        """Tables and WAL mode, for a new file possibly opened by several processes at once:
+        switching the journal mode can report "locked" immediately (no busy wait) - retried
+        within the store's timeout, then Unavailable."""
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                with self._conn_ctx() as c:
+                    if self.path != ":memory:":
+                        c.execute("PRAGMA journal_mode=WAL")
+                    c.execute("BEGIN IMMEDIATE")
+                    try:
+                        for stmt in filter(str.strip, self._SCHEMA.split(";")):
+                            c.execute(stmt)
+                        c.execute("COMMIT")
+                    except BaseException:
+                        c.execute("ROLLBACK")
+                        raise
+                return
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) or time.monotonic() > deadline:
+                    raise Unavailable(f"sqlite: {e}") from e
+                time.sleep(0.02)
+
     def _connect(self):
         conn = sqlite3.connect(self.path, timeout=self.timeout, isolation_level=None, check_same_thread=False)
-        if self.path != ":memory:":
-            conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA busy_timeout={int(self.timeout * 1000)}")
         return conn
 
     def _conn(self):
@@ -210,28 +238,27 @@ class SqliteStore(Store):
         return self._Ctx(self)
 
     def initialize(self, authority_id: str) -> Dict:
-        def init(txn):
-            meta = txn.meta()
-            if meta:
-                if meta["authority_id"] != authority_id:
-                    raise ValueError(f"this store belongs to authority {meta['authority_id']}, not {authority_id}")
-                return meta
-            return None
-        meta = self.run(init)
-        if meta is None:
+        """Create the store's identity or check it - in one write-locked transaction, so two
+        processes initializing at once cannot each accept a different authority."""
+        try:
             with self._conn_ctx() as c:
+                c.execute("BEGIN IMMEDIATE")
                 try:
-                    c.execute("BEGIN IMMEDIATE")
-                    if not c.execute("SELECT 1 FROM meta").fetchone():
+                    rows = dict(c.execute("SELECT name, value FROM meta"))
+                    if not rows:
                         for k, v in {**_new_meta(authority_id), "revision": 0}.items():
                             c.execute("INSERT INTO meta VALUES (?, ?)", (k, json.dumps(v)))
+                    elif json.loads(rows["authority_id"]) != authority_id:
+                        raise ValueError(f"this store belongs to authority {json.loads(rows['authority_id'])}, "
+                                         f"not {authority_id}")
                     c.execute("COMMIT")
-                except Exception:
+                except BaseException:
                     c.execute("ROLLBACK")
                     raise
-            meta = self.run(lambda t: t.meta())
+        except sqlite3.Error as e:
+            raise Unavailable(f"sqlite: {e}") from e
         self.authority_id = authority_id
-        return meta
+        return self.run(lambda t: t.meta())
 
     def run(self, fn, write=False):
         try:
@@ -257,7 +284,7 @@ class SqliteStore(Store):
                                     c.execute("DELETE FROM idx WHERE name=? AND member=?", (index, m))
                         c.execute("UPDATE meta SET value=? WHERE name='revision'", (json.dumps(rev),))
                         for name, value in txn._meta.items():
-                            c.execute("UPDATE meta SET value=? WHERE name=?", (json.dumps(value), name))
+                            c.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (name, json.dumps(value)))
                         for e in txn._log:
                             c.execute("INSERT INTO log (revision, json) VALUES (?, ?)", (rev, json.dumps({**e, "revision": rev})))
                     c.execute("COMMIT")
@@ -331,17 +358,26 @@ class RedisStore(Store):
         self.authority_id = authority_id
         self.initialize(authority_id)
 
+    _INIT = """
+    if redis.call('EXISTS', KEYS[1]) == 0 then
+      redis.call('HSET', KEYS[1], unpack(ARGV))
+      redis.call('SET', KEYS[2], 0)
+    end
+    return redis.call('HGET', KEYS[1], 'authority_id')
+    """
+
     def initialize(self, authority_id):
+        """Create the store's identity or check it - one script, atomic: concurrent initializers
+        all see the same identity."""
+        import redis
+        args = [x for k, v in _new_meta(authority_id).items() for x in (k, json.dumps(v))]
         try:
-            meta = {k: json.dumps(v) for k, v in _new_meta(authority_id).items()}
-            if self.client.hsetnx(self.k.meta, "authority_id", meta["authority_id"]):
-                self.client.hset(self.k.meta, mapping=meta)
-                self.client.setnx(self.k.rev, 0)
-            return self.run(lambda t: t.meta())
-        except Exception as e:                       # noqa: BLE001
-            if isinstance(e, (ValueError, Unavailable)):
-                raise
+            owner = json.loads(self.client.eval(self._INIT, 2, self.k.meta, self.k.rev, *args))
+        except (redis.ConnectionError, redis.TimeoutError, redis.ResponseError) as e:
             raise Unavailable(f"redis: {e}") from e
+        if owner != authority_id:
+            raise ValueError(f"this store belongs to authority {owner}, not {authority_id}")
+        return self.run(lambda t: t.meta())
 
     def run(self, fn, write=False):
         import redis

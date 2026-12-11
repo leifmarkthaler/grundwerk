@@ -22,6 +22,6 @@ def new_id(kind: str) -> str:
 
 
 def is_id(value: str, kind: str = None) -> bool:
-    if not isinstance(value, str) or not _ID.match(value):
+    if not isinstance(value, str) or not _ID.fullmatch(value):
         return False
     return kind is None or value.startswith(PREFIX[kind] + "_")
