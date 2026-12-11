@@ -71,6 +71,21 @@ to the store at bootstrap by its digest. An authority refuses to open the store 
 and the command line always uses the store's own - changing what roles may grant is a deliberate
 migration, never a silent widening.
 
+## Backups and migrations
+
+- **Backup of one authority** (`RedisStore.backup_to`, `grundwerk backup FILE`): every key, read in
+  one consistent state, into a new 0600 file with a SHA-256 over its content, verified key by key
+  against the store. It works on any Redis, also one Grundwerk does not run. The payloads are Redis
+  DUMP format: restore into the same or a newer Redis. `grundwerk restore FILE` refuses to overwrite
+  an existing authority unless `--replace`; afterwards `new-generation` before it serves.
+- **Schema versions**: a store records its schema; Grundwerk refuses a newer one ("upgrade Grundwerk")
+  and an older one ("run grundwerk migrate").
+- **Migrations** (`grundwerk migrate --backup FILE`, installation administrators): the store is held
+  first - every other write refuses until the migration has finished, decisions continue - then a
+  backup is taken and verified, then the steps run, one transaction each, the schema version and the
+  progress written with each step. An interrupted migration keeps the store held and resumes where
+  it stopped (no second backup). Every step is tested on a store of the version before it.
+
 ## What is not guaranteed
 
 - **Check and use are not one transaction.** An application acts after the decision; a revocation

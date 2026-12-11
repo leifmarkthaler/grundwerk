@@ -44,5 +44,17 @@ Redis-first (decisions 0005-0007):
 - Delegation tested along every path: later grants, later group membership, re-activation;
   credentials from installation administrators follow later grants (intended).
 
-Next: schema versions and migrations, durability and isolation tests (two Redis services), then the
-Grundwerk server - the identity API Gleitzeit calls - and the node registry.
+Schema versions and migrations (A2, docs/design/server-draft.md 4 and 8.5):
+
+- A store records its schema; other schemas are refused when it is opened (newer: upgrade; older:
+  migrate). New stores start at the current schema.
+- `Authority.migrate` / `grundwerk migrate --backup FILE`: exclusive (other writes refused, decisions
+  continue), a verified backup before any change, one transaction per step with schema version and
+  progress, resumable after an interruption (tested by failing a step; the exclusive-mode test fails
+  with the guard removed).
+- Logical backup of one authority (`backup_to`, `verify_backup`, `restore_from`; `grundwerk backup`,
+  `restore`): consistent, 0600, digest-checked, verified key by key, works on any Redis.
+
+Next (server-draft.md 8.7): A3 private Redis lifecycle, A4 server API and the two policies
+(`grundwerk.*` infrastructure roles, Pydantic models), A5 atomic provisioning and legacy migration,
+A6 HTTPX client, A7 isolation tests, then the node registry.

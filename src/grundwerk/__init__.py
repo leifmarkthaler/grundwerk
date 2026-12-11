@@ -6,9 +6,9 @@ Grundwerk's own Redis. See authority.py."""
 from .authority import Authority, Decision, NotAuthorized, Policy
 from .scope import INSTALLATION, Scope, ScopeError
 from .store import Conflict, RedisStore, Unavailable
-from . import ids
+from . import ids, migrations
 
 __version__ = "0.0.1.dev3"
 
 __all__ = ["Authority", "Decision", "NotAuthorized", "Policy", "Scope", "ScopeError", "INSTALLATION",
-           "RedisStore", "Unavailable", "Conflict", "ids", "__version__"]
+           "RedisStore", "Unavailable", "Conflict", "ids", "migrations", "__version__"]

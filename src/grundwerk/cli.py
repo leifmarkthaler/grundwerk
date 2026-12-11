@@ -5,6 +5,9 @@
     grundwerk check --namespace research --role runner  # may GRUNDWERK_TOKEN act as runner there?
     grundwerk export                                 # everything but secrets, as JSON (administrators)
     grundwerk new-generation                         # after restoring a backup, before it serves
+    grundwerk backup FILE                            # one authority's keys, consistent, verified
+    grundwerk restore FILE [--replace]               # then: new-generation
+    grundwerk migrate --backup FILE                  # to the current schema (backup taken and verified first)
 
 Where: --redis (or GRUNDWERK_REDIS, default redis://127.0.0.1:6379/0) - Grundwerk's own Redis,
 never Gleitzeit's; --authority (or GRUNDWERK_AUTHORITY) - optional when the Redis holds exactly
@@ -15,7 +18,8 @@ at bootstrap: every later command uses the store's own policy. `bootstrap --poli
 sets it ({"administers": {role: [grantable roles]}, "bootstrap_role": ..., "version": ...});
 without, a generic one (`admin` administers everything, `ns-admin` grants `runner`/`viewer`).
 Tokens are read from GRUNDWERK_TOKEN, never from arguments (they would land in shell history).
-Backups are Redis backups (docs/identity.md): restore, then `new-generation`."""
+Backups: `backup` (one authority, any Redis) or Redis's own snapshots; after any restore,
+`new-generation` before the authority serves."""
 import argparse
 import json
 import os
@@ -24,6 +28,7 @@ import sys
 from .authority import Authority, Policy
 from .scope import Scope
 from .store import RedisStore, Unavailable
+from .migrations import SchemaError
 from . import ids
 
 GENERIC = Policy(administers={"admin": {"admin", "ns-admin", "runner", "viewer"}, "ns-admin": {"runner", "viewer"}},
@@ -46,7 +51,7 @@ def _authorities(client) -> list:
     return sorted(out)
 
 
-def _open(a, policy: Policy = None) -> Authority:
+def _open(a, policy: Policy = None, for_migration: bool = False) -> Authority:
     client = _client(a.redis)
     aid = a.authority
     if not aid:
@@ -57,7 +62,7 @@ def _open(a, policy: Policy = None) -> Authority:
         aid = found[0]
     raw = client.hget("{gw:" + aid + "}:meta", "policy")
     bound = Policy.from_dict(json.loads(raw)) if raw else None
-    return Authority(RedisStore(client, aid), bound or policy or GENERIC)
+    return Authority(RedisStore(client, aid), bound or policy or GENERIC, for_migration=for_migration)
 
 
 def _token() -> str:
@@ -82,6 +87,12 @@ def main(argv=None) -> int:
     c.add_argument("--role", action="append", required=True)
     sub.add_parser("export")
     sub.add_parser("new-generation")
+    sub.add_parser("backup").add_argument("file")
+    r = sub.add_parser("restore")
+    r.add_argument("file")
+    r.add_argument("--replace", action="store_true", help="overwrite the authority if it exists here")
+    m = sub.add_parser("migrate")
+    m.add_argument("--backup", required=True, help="a new file: the backup taken (and verified) before the migration")
     a = p.parse_args(argv)
     try:
         if a.cmd == "init":
@@ -100,8 +111,21 @@ def main(argv=None) -> int:
             print(json.dumps(_open(a).export(_token()), indent=1))
         elif a.cmd == "new-generation":
             print(_open(a).new_generation(_token()))
+        elif a.cmd == "backup":
+            auth = _open(a)
+            auth.export(_token())                         # an installation administrator's act
+            summary = auth.store.backup_to(a.file)
+            auth.store.verify_backup(a.file)
+            print(json.dumps({**summary, "verified": True}, indent=1))
+        elif a.cmd == "restore":
+            aid = RedisStore.restore_from(_client(a.redis), a.file, replace=a.replace)
+            print(f"restored {aid} - now: grundwerk --authority {aid} new-generation (before it serves)")
+        elif a.cmd == "migrate":
+            print(json.dumps(_open(a, for_migration=True).migrate(_token(), a.backup), indent=1))
     except Unavailable as e:
         sys.exit(f"unavailable: {e}")
+    except (SchemaError, ValueError, FileExistsError) as e:
+        sys.exit(str(e))
     return 0
 
 

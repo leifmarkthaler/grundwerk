@@ -26,11 +26,12 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from . import ids
 
-SCHEMA = 1
-
-
 class Unavailable(RuntimeError):
     """The store cannot be read or written - callers fail closed."""
+
+
+class Migrating(Unavailable):
+    """A migration holds the store: writes wait until it is finished (reads continue)."""
 
 
 class Conflict(RuntimeError):
@@ -101,7 +102,7 @@ class Txn:
 
     def set_meta(self, name: str, value: Any) -> None:
         self._need_write()
-        if name not in ("generation", "policy", "policy_digest"):
+        if name not in ("generation", "policy", "policy_digest", "schema", "migrating", "migration"):
             raise ValueError(f"meta {name!r} is not changeable")
         self._meta[name] = value
 
@@ -125,8 +126,9 @@ class Store:
 
 
 def _new_meta(authority_id: str) -> Dict:
+    from . import migrations                     # a new store starts at the current schema
     return {"authority_id": authority_id, "store_id": ids.new_id("store"), "generation": ids.new_id("generation"),
-            "schema": SCHEMA, "created_at": time.time()}
+            "schema": migrations.CURRENT, "created_at": time.time()}
 
 
 # ---------------------------------------------------------------- Redis
@@ -197,7 +199,8 @@ class RedisStore(Store):
             raise ValueError(f"this store belongs to authority {owner}, not {authority_id}")
         return self.run(lambda t: t.meta())
 
-    def run(self, fn, write=False):
+    def run(self, fn, write=False, migration=False):
+        """`migration`: this write is a migration's own - allowed while the store is held."""
         import redis
         for _ in range(self.retries):
             try:
@@ -208,6 +211,8 @@ class RedisStore(Store):
                     txn.base_revision = before
                     result = fn(txn)
                     if write and txn.changed:
+                        if not migration and txn.meta().get("migrating"):
+                            raise Migrating("a migration is running - writes wait until it has finished")
                         self._check_types(pipe, txn)
                     pipe.multi()
                     if write and txn.changed:
@@ -253,6 +258,95 @@ class RedisStore(Store):
             got = got.decode() if isinstance(got, bytes) else got
             if got not in (kind, "none"):
                 raise Unavailable(f"store damaged: {key} is a {got}, not a {kind} - restore it")
+
+    # ------------------------------------------------------------ logical backup of one authority
+
+    BACKUP_FORMAT = "grundwerk-backup/1"
+
+    def backup_to(self, path: str) -> Dict:
+        """Every key of this authority, read in one consistent state (validated by the WATCH on
+        the revision), into a new file (created exclusively, mode 0600) with a SHA-256 over its
+        content. Works on any Redis - including one Grundwerk does not run. The payloads are Redis
+        DUMP format: restore into the same or a newer Redis version."""
+        import base64
+        import os
+
+        def read(txn):
+            pipe = txn.pipe
+            keys = sorted(k.decode() for k in pipe.scan_iter(match=self.k.base + "*", count=500))
+            return {"keys": [{"key": k, "dump": base64.b64encode(pipe.dump(k)).decode()} for k in keys],
+                    "meta": txn.meta()}
+        snap = self.run(read)
+        body = {"format": self.BACKUP_FORMAT, "authority_id": self.authority_id,
+                "revision": snap["meta"]["revision"], "generation": snap["meta"]["generation"],
+                "store_id": snap["meta"]["store_id"], "schema": snap["meta"].get("schema"),
+                "redis_version": self.client.info("server").get("redis_version"),
+                "created_at": time.time(), "keys": snap["keys"]}
+        from .hashing import digest
+        doc = {**body, "digest": digest("grundwerk:backup:v1", body)}
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f)
+            f.flush()
+            os.fsync(f.fileno())
+        return {k: doc[k] for k in ("authority_id", "revision", "generation", "schema", "digest")} | \
+            {"keys": len(doc["keys"]), "path": path}
+
+    @staticmethod
+    def read_backup(path: str) -> Dict:
+        """A backup file, its digest checked - ValueError if it was changed or is not one."""
+        from .hashing import digest
+        with open(path) as f:
+            doc = json.load(f)
+        if doc.get("format") != RedisStore.BACKUP_FORMAT:
+            raise ValueError(f"{path}: not a {RedisStore.BACKUP_FORMAT} file")
+        body = {k: v for k, v in doc.items() if k != "digest"}
+        if digest("grundwerk:backup:v1", body) != doc.get("digest"):
+            raise ValueError(f"{path}: the digest does not match - the file was changed or is damaged")
+        prefix = "{gw:" + doc["authority_id"] + "}"
+        if any(not e["key"].startswith(prefix) for e in doc["keys"]):
+            raise ValueError(f"{path}: holds keys of another authority")
+        return doc
+
+    def verify_backup(self, path: str) -> Dict:
+        """The backup equals this authority's current keys, key by key (call it while writes are
+        held - during a migration - or right after taking it)."""
+        import base64
+        doc = self.read_backup(path)
+        if doc["authority_id"] != self.authority_id:
+            raise ValueError("the backup is of another authority")
+
+        def read(txn):
+            pipe = txn.pipe
+            keys = sorted(k.decode() for k in pipe.scan_iter(match=self.k.base + "*", count=500))
+            return {k: pipe.dump(k) for k in keys}
+        live = self.run(read)
+        saved = {e["key"]: base64.b64decode(e["dump"]) for e in doc["keys"]}
+        if set(live) != set(saved):
+            raise ValueError(f"the backup has {len(saved)} keys, the store {len(live)}")
+        differ = [k for k in live if live[k] != saved[k]]
+        if differ:
+            raise ValueError(f"{len(differ)} keys differ from the backup (first: {differ[0]})")
+        return {"verified": True, "keys": len(saved), "revision": doc["revision"], "digest": doc["digest"]}
+
+    @staticmethod
+    def restore_from(client, path: str, replace: bool = False) -> str:
+        """Restore one authority's keys from a backup file. Refuses to overwrite an existing
+        authority unless `replace`. Afterwards: Authority.new_generation before it serves."""
+        import base64
+        doc = RedisStore.read_backup(path)
+        prefix = "{gw:" + doc["authority_id"] + "}"
+        existing = list(client.scan_iter(match=prefix + "*", count=500))
+        if existing and not replace:
+            raise ValueError(f"authority {doc['authority_id']} exists here ({len(existing)} keys) - replace=True "
+                             f"to overwrite it")
+        pipe = client.pipeline(transaction=True)
+        for k in existing:
+            pipe.delete(k)
+        for e in doc["keys"]:
+            pipe.restore(e["key"], 0, base64.b64decode(e["dump"]), replace=True)
+        pipe.execute()
+        return doc["authority_id"]
 
     def log_entries(self, since_revision=0):
         out = [json.loads(v) for v in self.client.lrange(self.k.log, 0, -1)]

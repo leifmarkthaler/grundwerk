@@ -124,11 +124,20 @@ def _parse(token: str) -> Optional[Tuple[str, str]]:
 
 
 class Authority:
-    def __init__(self, store: Store, policy: Policy, clock: Callable[[], float] = time.time):
+    def __init__(self, store: Store, policy: Policy, clock: Callable[[], float] = time.time,
+                 for_migration: bool = False):
         if not getattr(store, "authority_id", None):
             raise ValueError("the store must be initialized with its authority id")
         self.store, self.policy, self.clock = store, policy, clock
         self.authority_id = store.authority_id
+        from . import migrations
+        schema = store.run(lambda txn: txn.meta().get("schema"))
+        if schema is not None and schema > migrations.CURRENT:
+            raise migrations.SchemaError(f"the store has schema {schema}, this Grundwerk reads {migrations.CURRENT} "
+                                         f"- upgrade Grundwerk")
+        if schema is not None and schema < migrations.CURRENT and not for_migration:
+            raise migrations.SchemaError(f"the store has schema {schema}, this Grundwerk needs {migrations.CURRENT} "
+                                         f"- run `grundwerk migrate` (after a backup)")
         bound = store.run(lambda txn: txn.meta().get("policy_digest"))
         if bound is not None and bound != policy.digest:
             raise ValueError(f"this store was bootstrapped under another policy ({bound}); changing the policy "
@@ -262,7 +271,7 @@ class Authority:
             return fn(txn, p, can_administer, refuse)
         return self.store.run(tx)
 
-    def _admin(self, actor_token: str, op: str, fn: Callable, target_for_log: str = ""):
+    def _admin(self, actor_token: str, op: str, fn: Callable, target_for_log: str = "", migration: bool = False):
         """Run an administrative operation: authenticate the actor and apply fn(txn, actor,
         can_administer, can_grant) in one write transaction with a log entry."""
         def tx(txn):
@@ -290,7 +299,7 @@ class Authority:
             txn.log({"at": self.clock(), "actor": p["id"], "op": op, "target": details.pop("target", target_for_log),
                      "details": details, "policy_version": self.policy.version, "policy_digest": self.policy.digest})
             return result
-        return self.store.run(tx, write=True)
+        return self.store.run(tx, write=True, migration=migration)
 
     def bootstrap(self, label: str, kind: str = "human") -> Tuple[str, str]:
         """The first principal, with the policy's bootstrap role on the installation - only on
@@ -495,6 +504,64 @@ class Authority:
             txn.set_meta("generation", gen)
             return gen, {"target": self.authority_id, "generation": gen}
         return self._admin(actor, "store.new_generation", op)
+
+    # ------------------------------------------------------------ migration
+
+    def migrate(self, actor: str, backup_path: str) -> Dict:
+        """Bring the store to the current schema - installation administrators only, exclusively:
+
+        1. hold the store (`meta.migrating`): every other write refuses until the migration is done
+           (decisions continue);
+        2. take a backup of the held store into `backup_path` and verify it key by key against the
+           live store - only then change anything (not repeated when resuming an interrupted run);
+        3. run the steps, one transaction each, the schema version and the progress written with each
+           step's changes - an interrupted migration resumes at the step it was in;
+        4. release the store.
+        Open the Authority with for_migration=True for a store at an older schema."""
+        from . import migrations
+
+        def begin(txn, p, can_administer, can_grant, refuse):
+            if not can_administer(INSTALLATION):
+                refuse("migrations are for installation administrators")
+            meta = txn.meta()
+            state = meta.get("migration")
+            schema = meta.get("schema", 1)
+            if state is None:
+                if schema >= migrations.CURRENT:
+                    return None, {"target": self.authority_id, "nothing": True}
+                state = {"from": schema, "to": migrations.CURRENT, "at": schema, "backup": None}
+            txn.set_meta("migrating", True)
+            txn.set_meta("migration", state)
+            return state, {"target": self.authority_id, **state}
+        state = self._admin(actor, "store.migration.begin", begin, migration=True)
+        if state is None:
+            return {"migrated": False, "schema": migrations.CURRENT}
+        if not state.get("backup"):
+            taken = self.store.backup_to(backup_path)
+            self.store.verify_backup(backup_path)
+
+            def record(txn, p, can_administer, can_grant, refuse):
+                st = {**txn.meta()["migration"], "backup": {"path": backup_path, "digest": taken["digest"]}}
+                txn.set_meta("migration", st)
+                return st, {"target": self.authority_id, "backup": st["backup"]}
+            state = self._admin(actor, "store.migration.backup", record, migration=True)
+        for version in range(state["at"], state["to"]):
+            step = migrations.STEPS[version]
+
+            def run_step(txn, p, can_administer, can_grant, refuse, version=version, step=step):
+                step(txn)
+                st = {**txn.meta()["migration"], "at": version + 1}
+                txn.set_meta("migration", st)
+                txn.set_meta("schema", version + 1)
+                return st, {"target": self.authority_id, "from": version, "to": version + 1}
+            state = self._admin(actor, "store.migration.step", run_step, migration=True)
+
+        def finish(txn, p, can_administer, can_grant, refuse):
+            txn.set_meta("migrating", False)
+            txn.set_meta("migration", None)
+            return None, {"target": self.authority_id, "schema": state["to"]}
+        self._admin(actor, "store.migration.finish", finish, migration=True)
+        return {"migrated": True, "from": state["from"], "schema": state["to"], "backup": state["backup"]}
 
     # ------------------------------------------------------------ reading
 
