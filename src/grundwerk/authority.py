@@ -182,6 +182,9 @@ class Authority:
         d = Decision(outcome="denied", reason="", scope=scope.to_dict(), roles_asked=sorted(roles),
                      store=self._store_identity(txn), policy_version=self.policy.version,
                      policy_digest=self.policy.digest, at=self.clock())
+        if txn.meta().get("recovery_required"):
+            d.outcome, d.reason = "unavailable", "recovery pending - restored from a backup"
+            return self._seal(d)
         cred, p, why = self._authenticate(txn, token)
         if not p:
             d.outcome, d.reason = "unauthenticated", why
@@ -248,11 +251,18 @@ class Authority:
         return [(g["usable_scope"], set(self.policy.administers[g["role"]]))
                 for g in self._usable(txn, cred, p) if g["role"] in self.policy.administers]
 
+    @staticmethod
+    def _held(txn: Txn) -> None:
+        from .store import RecoveryPending
+        if txn.meta().get("recovery_required"):
+            raise RecoveryPending("restored from a backup - recover it first (grundwerk recover)")
+
     def _reader(self, actor_token: str, fn: Callable):
         """A read that needs an authenticated actor: fn(txn, actor, can_administer, refuse) in one
         read transaction. Library methods are not network endpoints - but they are written as if
         they were: nothing reads identity state without saying who reads it."""
         def tx(txn):
+            self._held(txn)
             cred, p, why = self._authenticate(txn, actor_token)
             if not p:
                 raise NotAuthorized(self._seal(Decision("unauthenticated", why, {}, [], at=self.clock(),
@@ -275,6 +285,7 @@ class Authority:
         """Run an administrative operation: authenticate the actor and apply fn(txn, actor,
         can_administer, can_grant) in one write transaction with a log entry."""
         def tx(txn):
+            self._held(txn)
             cred, p, why = self._authenticate(txn, actor_token)
             if not p:
                 raise NotAuthorized(self._seal(Decision("unauthenticated", why, {}, [], at=self.clock(),
@@ -310,6 +321,7 @@ class Authority:
             txn.set_meta("policy", self.policy.to_dict())
             txn.set_meta("policy_digest", self.policy.digest)
             pid = self._new_principal(txn, kind, label, None, "bootstrap")
+            txn.set_meta("bootstrap_admin", pid)            # recovery reissues this principal's credential
             self._new_grant(txn, pid, self.policy.bootstrap_role, INSTALLATION, "bootstrap")
             cid, token = self._new_credential(txn, pid, None, None, "bootstrap",
                                               ceiling=[(INSTALLATION, set(self.policy.roles))])
@@ -537,11 +549,12 @@ class Authority:
         if state is None:
             return {"migrated": False, "schema": migrations.CURRENT}
         if not state.get("backup"):
-            taken = self.store.backup_to(backup_path)
-            self.store.verify_backup(backup_path)
+            from . import archive
+            archive.create(self.store, backup_path)
+            checked = archive.verify_best(self.store, backup_path)      # full, else live - recorded which
 
             def record(txn, p, can_administer, can_grant, refuse):
-                st = {**txn.meta()["migration"], "backup": {"path": backup_path, "digest": taken["digest"]}}
+                st = {**txn.meta()["migration"], "backup": {"path": backup_path, "verified": checked["level"]}}
                 txn.set_meta("migration", st)
                 return st, {"target": self.authority_id, "backup": st["backup"]}
             state = self._admin(actor, "store.migration.backup", record, migration=True)

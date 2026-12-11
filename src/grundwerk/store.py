@@ -34,6 +34,10 @@ class Missing(Unavailable):
     """The authority's store is not in this Redis - opening never creates one."""
 
 
+class RecoveryPending(Unavailable):
+    """A restored store serves nothing until it is recovered (recovery.recover)."""
+
+
 class Migrating(Unavailable):
     """A migration holds the store: writes wait until it is finished (reads continue)."""
 
@@ -106,7 +110,8 @@ class Txn:
 
     def set_meta(self, name: str, value: Any) -> None:
         self._need_write()
-        if name not in ("generation", "policy", "policy_digest", "schema", "migrating", "migration"):
+        if name not in ("generation", "policy", "policy_digest", "schema", "migrating", "migration",
+                        "bootstrap_admin", "recovery_required", "recovery_progress"):
             raise ValueError(f"meta {name!r} is not changeable")
         self._meta[name] = value
 
@@ -223,8 +228,9 @@ class RedisStore(Store):
             raise ValueError(f"this store belongs to authority {owner}, not {authority_id}")
         return self.run(lambda t: t.meta())
 
-    def run(self, fn, write=False, migration=False):
-        """`migration`: this write is a migration's own - allowed while the store is held."""
+    def run(self, fn, write=False, migration=False, recovery=False):
+        """`migration` / `recovery`: this write is a migration's or a recovery's own - allowed
+        while the store is held for it."""
         import redis
         for _ in range(self.retries):
             try:
@@ -235,7 +241,10 @@ class RedisStore(Store):
                     txn.base_revision = before
                     result = fn(txn)
                     if write and txn.changed:
-                        if not migration and txn.meta().get("migrating"):
+                        meta = txn.meta()
+                        if not recovery and meta.get("recovery_required"):
+                            raise RecoveryPending("restored from a backup - recover it first (grundwerk recover)")
+                        if not migration and meta.get("migrating"):
                             raise Migrating("a migration is running - writes wait until it has finished")
                         self._check_types(pipe, txn)
                     pipe.multi()
@@ -287,13 +296,10 @@ class RedisStore(Store):
 
     BACKUP_FORMAT = "grundwerk-backup/1"
 
-    def backup_to(self, path: str) -> Dict:
-        """Every key of this authority, read in one consistent state (validated by the WATCH on
-        the revision), into a new file (created exclusively, mode 0600) with a SHA-256 over its
-        content. Works on any Redis - including one Grundwerk does not run. The payloads are Redis
-        DUMP format: restore into the same or a newer Redis version."""
+    def snapshot(self) -> Dict:
+        """The backup document (with its digest) in memory - every key of this authority, read in
+        one state validated by the WATCH."""
         import base64
-        import os
 
         def read(txn):
             pipe = txn.pipe
@@ -307,7 +313,14 @@ class RedisStore(Store):
                 "redis_version": self.client.info("server").get("redis_version"),
                 "created_at": time.time(), "keys": snap["keys"]}
         from .hashing import digest
-        doc = {**body, "digest": digest("grundwerk:backup:v1", body)}
+        return {**body, "digest": digest("grundwerk:backup:v1", body), "_meta": snap["meta"]}
+
+    def backup_to(self, path: str) -> Dict:
+        """The snapshot into a new file (created exclusively, mode 0600, fsynced). The payloads
+        are Redis DUMP format: restore into the same or a newer Redis version."""
+        import os
+        doc = self.snapshot()
+        doc.pop("_meta")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(doc, f)
@@ -320,11 +333,14 @@ class RedisStore(Store):
     def read_backup(path: str) -> Dict:
         """A backup file, its digest checked - ValueError if it was changed or is not one."""
         from .hashing import digest
-        with open(path) as f:
-            doc = json.load(f)
+        if isinstance(path, dict):
+            doc = path
+        else:
+            with open(path) as f:
+                doc = json.load(f)
         if doc.get("format") != RedisStore.BACKUP_FORMAT:
             raise ValueError(f"{path}: not a {RedisStore.BACKUP_FORMAT} file")
-        body = {k: v for k, v in doc.items() if k != "digest"}
+        body = {k: v for k, v in doc.items() if k not in ("digest", "_meta")}
         if digest("grundwerk:backup:v1", body) != doc.get("digest"):
             raise ValueError(f"{path}: the digest does not match - the file was changed or is damaged")
         prefix = "{gw:" + doc["authority_id"] + "}"
@@ -354,11 +370,12 @@ class RedisStore(Store):
         return {"verified": True, "keys": len(saved), "revision": doc["revision"], "digest": doc["digest"]}
 
     @staticmethod
-    def restore_from(client, path: str, replace: bool = False) -> str:
-        """Restore one authority's keys from a backup file. Refuses to overwrite an existing
-        authority unless `replace`. Afterwards: Authority.new_generation before it serves."""
+    def restore_from(client, path, replace: bool = False, mark: Optional[Dict] = None) -> str:
+        """Restore one authority's keys from a backup (a file path, or a document already read and
+        checked). Refuses to overwrite an existing authority unless `replace`. `mark`: meta fields
+        set in the same transaction (a restored store is marked for recovery - archive.py)."""
         import base64
-        doc = RedisStore.read_backup(path)
+        doc = RedisStore.read_backup(path) if isinstance(path, str) else path
         prefix = "{gw:" + doc["authority_id"] + "}"
         existing = list(client.scan_iter(match=prefix + "*", count=500))
         if existing and not replace:
@@ -369,7 +386,9 @@ class RedisStore(Store):
             pipe.delete(k)
         for e in doc["keys"]:
             pipe.restore(e["key"], 0, base64.b64decode(e["dump"]), replace=True)
-        pipe.execute()
+        for name, value in (mark or {}).items():
+            pipe.hset(prefix + ":meta", name, json.dumps(value))
+        pipe.execute()                                   # one MULTI/EXEC: all keys and the mark, or none
         return doc["authority_id"]
 
     def log_entries(self, since_revision=0):

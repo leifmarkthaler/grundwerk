@@ -61,11 +61,13 @@ def test_a_migration_backs_up_then_steps_then_releases(make_store, monkeypatch, 
     store, admin = old_store(make_store)
     monkeypatch.setattr(migrations, "CURRENT", 3)
     a = Authority(store, POLICY, for_migration=True)
-    backup = str(tmp_path / "before.json")
+    backup = str(tmp_path / "before.tar.gz")
     result = a.migrate(admin, backup)
     assert result["migrated"] and result["from"] == 1 and result["schema"] == 3
     assert oct(os.stat(backup).st_mode & 0o777) == "0o600"
-    assert json.load(open(backup))["schema"] == 1                       # the backup is of the old schema
+    from grundwerk import archive
+    assert archive.verify(backup)["schema"] == 1                         # the backup is of the old schema
+    assert result["backup"]["verified"] in ("full", "live")
     b = Authority(store, POLICY)                                        # opens now without for_migration
     exported = b.export(admin)
     assert all(p.get("note") == "v2" for p in store.run(lambda t: t.all("principals")).values())
