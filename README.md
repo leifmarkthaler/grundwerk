@@ -10,6 +10,8 @@ Grundwerk is a lightweight Python toolkit for managing distributed computational
 
 It provides a consistent interface to hardware, processes, containers, databases and services across independent infrastructure nodes.
 
+Grundwerk is built for the processes [Gleitzeit](https://pypi.org/project/gleitzeit/) runs: it provides the identities, access decisions and infrastructure resources behind Gleitzeit's workflows. It can also be used on its own.
+
 Status: **planning** — not yet ready for use.
 
 ### Scope
