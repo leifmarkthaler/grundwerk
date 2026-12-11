@@ -34,9 +34,16 @@ Status: **planning** - nothing usable yet.
 
 ### Non-goals
 
-Grundwerk is not a distributed orchestration engine, container runtime, monitoring platform, cluster manager or autonomous supervisory system.
+Grundwerk provides lightweight, distributed resource and identity management. It is intentionally not:
 
-It does not replace Docker, Kubernetes, Prometheus or existing operating-system security mechanisms.
+- A workflow orchestration or task scheduling engine.
+- A container orchestration platform or Kubernetes replacement.
+- A distributed consensus system or general-purpose service mesh.
+- A general-purpose remote shell or infrastructure provisioning system.
+- A replacement for operating-system security, container isolation or database-native access controls.
+- A comprehensive infrastructure observability platform.
+
+Grundwerk integrates with existing infrastructure and exposes its resources, identities and services through a consistent management and authorization interface. It operates independently of Gleitzeit and does not require a workflow engine.
 
 ### Ecosystem integration
 
