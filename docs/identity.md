@@ -255,8 +255,9 @@ and never reaches the client's state):
   converted); `principal` with `authority_id`, `id`, `kind`; `requester` with such a `principal` and
   `matched_grants` (a list of strings, possibly empty). Each may be absent or `null` where the outcome
   has none. Fields a newer server adds are allowed, at every level.
-- **`whoami`** - it identifies someone, so fully: `null`, or a principal record with `id`, `kind`,
-  `label`, `status` (strings), `namespace` (a string or `null`), `created_at` (a number).
+- **`whoami`** - it identifies someone, so fully: `null`, or a principal record with every key present -
+  `id`, `kind`, `label`, `status` (strings), `namespace` (a string or `null`; a missing one is not an
+  unscoped identity), `created_at` (a number); `authority_id` optional (0.1.x servers do not send it).
 - **`authority()`** - the authority's identity (as `store` above) and the caller's `principal`, fully;
   `policies` as an object.
 - **Administrative answers** (`principals`, `principal`, `groups`, `grants`, `nodes`, `node`, `resources`,

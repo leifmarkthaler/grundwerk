@@ -161,15 +161,17 @@ def _requester_problem(r: Any) -> Optional[str]:
 
 
 def _public_principal_problem(p: Any) -> Optional[str]:
-    """A principal's public record (whoami): it identifies someone - every field checked.
-    authority_id is not part of it (0.1.x servers do not send it); when present it is a string."""
+    """A principal's public record (whoami): it identifies someone - every field checked, all six keys
+    present. authority_id is not part of it (0.1.x servers do not send it); when present it is a string."""
     why = _fields(p, "principal", strings=("id", "kind", "label", "status"))
     if why is not None:
         return why
-    if p.get("namespace") is not None and not isinstance(p["namespace"], str):
-        return "principal.namespace not a string"
-    if "created_at" in p and (isinstance(p["created_at"], bool) or not isinstance(p["created_at"], (int, float))):
-        return "principal.created_at not a number"
+    # every key a 0.1.x server emits (Authority._public) is required: a missing namespace is not an
+    # unscoped identity (GW-016-GPT-01)
+    if "namespace" not in p or (p["namespace"] is not None and not isinstance(p["namespace"], str)):
+        return "principal.namespace missing or not a string or null"
+    if isinstance(p.get("created_at"), bool) or not isinstance(p.get("created_at"), (int, float)):
+        return "principal.created_at missing or not a number"
     if "authority_id" in p and not isinstance(p["authority_id"], str):
         return "principal.authority_id not a string"
     return None

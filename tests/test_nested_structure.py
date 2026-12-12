@@ -410,3 +410,52 @@ def test_kept_agent_enroll_valid_answer(tmp_path, monkeypatch):
     a, enroll = _agent_enroll(tmp_path, monkeypatch, {"node": "nod_1", "authority_id": "aut_1", "token": "tok"})
     assert enroll() == {"node": "nod_1", "authority_id": "aut_1"}
     assert a.token() == "tok"
+
+
+# ------------------------------------------------------------------ remediation 3: GW-016-GPT-01 (whoami missing keys)
+
+_WHO_MISSING = [(f"{f} missing", {"principal": {k: v for k, v in WHO.items() if k != f}})
+                for f in ("namespace", "created_at")]
+_WHO_CREATED = [(f"created_at {n}", {"principal": {**WHO, "created_at": v}})
+                for n, v in (("null", None), ("true", True), ("false", False), ("a string", "1.0"))]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("name,answer", _WHO_MISSING, ids=[n for n, _ in _WHO_MISSING])
+def test_defect_whoami_every_public_key_is_required(name, answer, kind):
+    """Authority._public always emits all six keys: a missing namespace is not an unscoped identity,
+    a missing or null created_at not a record."""
+    with pytest.raises(Unavailable):
+        _call(_answering(kind, answer), kind, "whoami", "cred")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("name,answer", _WHO_CREATED, ids=[n for n, _ in _WHO_CREATED])
+def test_whoami_created_at_must_be_a_number(name, answer, kind):
+    """A present created_at was checked from ca01fff on - kept."""
+    with pytest.raises(Unavailable):
+        _call(_answering(kind, answer), kind, "whoami", "cred")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("record", [WHO, {**WHO, "namespace": "ns-a"}, {**WHO, "created_at": 1700000000},
+                                    {**WHO, "authority_id": "aut_1", "extra": [1]}])
+def test_kept_whoami_complete_records(record, kind):
+    assert _call(_answering(kind, {"principal": record}), kind, "whoami", "cred") == record
+    assert _call(_answering(kind, {"principal": None}), kind, "whoami", "cred") is None
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_whoami_real_records_from_a_live_authority(auth, kind):
+    """Records as a live 0.1.6 authority emits them (Authority._public), unscoped and scoped."""
+    records = []
+    for label, namespace in (("unscoped", None), ("scoped", "ns-a")):
+        pid = auth.create_principal(auth.admin, "human", label, namespace)
+        _, token = auth.issue_credential(auth.admin, pid)
+        record = auth.whoami(token)
+        assert set(record) == {"id", "kind", "label", "status", "namespace", "created_at"}
+        assert record["namespace"] == namespace
+        records.append(record)
+    for record in records:
+        answer = json.loads(json.dumps({"principal": record}))       # as it travels
+        assert _call(_answering(kind, answer), kind, "whoami", "cred") == record

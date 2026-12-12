@@ -21,6 +21,10 @@ affected; use 0.1.6.**
   and the caller's identity - fully; administrative answers by their outer type only (documented as not
   validated field by field); ids the client returns must be strings. Malformed: `Unavailable`, never
   another exception.
+- **GW-016-GPT-01 (second auditor; reproduced by both auditors): `whoami` accepted a principal record
+  missing `namespace` or `created_at`** - a missing namespace read as an explicitly unscoped identity.
+  Every key a server emits is now required: `namespace` present (a string or `null`), `created_at`
+  present (a number, not a boolean, not `null`).
 - **The node agent** parses the controller's answers strictly and checks the token, node id, authority
   id and session it keeps before writing anything: malformed is an `AgentError`, and nothing is written.
 - Unchanged: the v4 hash contract, the context and nonce bounds, policy evaluation, the store schema.
