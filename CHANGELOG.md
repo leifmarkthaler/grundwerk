@@ -99,6 +99,15 @@ The HTTP API (A4 part 2):
 - httpx2 replaces httpx (decision 0009 amended): Starlette and FastAPI deprecate httpx in their test
   client; same API, unix sockets work, the OS certificate store for internal CAs.
 
+Provisioning (A5, server-draft.md 8.1.3 and 8.4):
+
+- `grundwerk provision`: administrator, the application's decider service and the migrated legacy
+  token in one transaction, after a 0600 handover file holds every id and secret - restartable at each
+  point (tested with a crash between the phases), refusing to initialize an authority twice.
+- Legacy tokens (an application's old shared token) authenticate by their whole hash, as a deprecated
+  service credential with the application's bootstrap role only - never `grundwerk.*`.
+- `owner.json` for lifecycle ownership.
+
 Next (server-draft.md 8.7): A4 server API and the two policies
 (`grundwerk.*` infrastructure roles, Pydantic models), A5 atomic provisioning and legacy migration,
 A6 HTTPX client, A7 isolation tests, then the node registry.

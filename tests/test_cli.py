@@ -71,3 +71,24 @@ def test_backup_restore_recover_and_migrate_commands_external(cli, monkeypatch, 
         assert cli("--redis", other, "check", "--namespace", "x", "--role", "grundwerk.admin")[0] == 0
     finally:
         drop(redis_client(db=14), aid)
+
+
+def test_provision_command(cli, monkeypatch, tmp_path):
+    from grundwerk.provision import read_handover
+    aid = cli("init")[1].strip()
+    cli.made.append(aid)
+    monkeypatch.setenv("GRUNDWERK_AUTHORITY", aid)
+    pol = tmp_path / "app.json"
+    pol.write_text(json.dumps({"domain": "app", "administers": {"app.admin": ["app.admin", "app.user"]},
+                               "bootstrap_role": "app.admin", "version": "app/1"}))
+    legacy = tmp_path / "old_token"
+    legacy.write_text("an-old-shared-installation-token-0123456789")
+    handover = str(tmp_path / "h.json")
+    out = json.loads(cli("provision", "--handover", handover, "--policy", str(pol), "--legacy-token-file",
+                         str(legacy))[1])
+    assert out["state"] == "created" and out["legacy"]
+    monkeypatch.setenv("GRUNDWERK_TOKEN", "an-old-shared-installation-token-0123456789")
+    assert cli("check", "--role", "app.admin")[0] == 0                       # old clients keep working
+    assert cli("check", "--role", "grundwerk.admin")[0] == 1                 # with no new authority
+    monkeypatch.setenv("GRUNDWERK_TOKEN", read_handover(handover)["admin"]["token"])
+    assert cli("check", "--role", "grundwerk.admin")[0] == 0

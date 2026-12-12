@@ -166,6 +166,24 @@ migration, never a silent widening.
   lower one.
 - A hash identifies a version of a record - not who wrote it, nor that it is current.
 
+## Provisioning for an application
+
+`grundwerk provision --handover FILE --policy app.json [--legacy-token-file F] [--owner ID]` - an
+application's first start (Gleitzeit runs it for a local Grundwerk), atomic and restartable:
+
+- the human administrator (`grundwerk.admin` and the application's bootstrap role), the application's
+  service principal (only `grundwerk.decide.<domain>`), and - with `--legacy-token-file` - the
+  application's old shared token, imported as a **deprecated** credential of its own service
+  principal with the application capability it had and no `grundwerk.*` role (old clients keep
+  working, gaining nothing; revoke it once they are reconfigured);
+- every id and secret is written to the handover file (exclusively, 0600, fsynced) before anything
+  exists in the store, then one transaction creates it all. A rerun with the same file completes a
+  crashed provisioning; no other file can initialize the authority again. The provisioner stores the
+  tokens and deletes the file. Lost after the commit: `grundwerk local-admin`.
+- `--owner` writes `owner.json` (which installation provisioned this Grundwerk) beside
+  `instance.json` (the running instance: id, pid, start time) - a provisioner stops only an instance
+  it provisioned, after checking the running process is that instance.
+
 ## The API
 
 `grundwerk serve` (with `grundwerk[server]`) offers the authority over HTTP on `DIR/api.sock` (a

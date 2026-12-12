@@ -9,6 +9,9 @@ Where the authority lives - one of:
     grundwerk --data-dir DIR init                      a new authority in a new data directory
     grundwerk --data-dir DIR serve                     run the service (until SIGTERM / Ctrl-C)
     grundwerk bootstrap "Leif" [--policy policy.json]  the first administrator (token shown once)
+    grundwerk provision --handover FILE [--policy app.json] [--legacy-token-file F] [--owner ID]
+                                                       an application's first start: administrator, its
+                                                       service, its legacy token - atomic, restartable
     grundwerk check --namespace research --role runner may GRUNDWERK_TOKEN act as runner there?
     grundwerk export | new-generation                  installation administrators
     grundwerk backup --output FILE.tar.gz              a verified backup archive (0600)
@@ -32,7 +35,7 @@ import os
 import sys
 import time
 
-from . import archive, doctor, recovery, service
+from . import archive, doctor, provision, recovery, service
 from .authority import Authority, NotAuthorized, Policy
 from .managed import ManagedError, ManagedRedis
 from .migrations import SchemaError
@@ -94,6 +97,13 @@ def main(argv=None) -> int:
     b = sub.add_parser("bootstrap")
     b.add_argument("label")
     b.add_argument("--policy", help="the application's policy as JSON (default: a generic one)")
+    pv = sub.add_parser("provision")
+    pv.add_argument("--handover", required=True, help="0600 file with the new tokens (reused by a rerun)")
+    pv.add_argument("--policy", help="the application's policy (JSON)")
+    pv.add_argument("--admin-label", default="administrator")
+    pv.add_argument("--service-label")
+    pv.add_argument("--legacy-token-file", help="a file holding the application's old shared token")
+    pv.add_argument("--owner", help="the provisioning application installation's id (owner.json)")
     c = sub.add_parser("check")
     for f in ("namespace", "node", "kind", "id"):
         c.add_argument(f"--{f}")
@@ -127,7 +137,7 @@ def main(argv=None) -> int:
         sys.exit(f"unavailable: {e}")
     except NotAuthorized as e:
         sys.exit(f"refused: {e}")
-    except (SchemaError, ValueError, FileExistsError, recovery.RecoveryError) as e:
+    except (SchemaError, ValueError, FileExistsError, recovery.RecoveryError, provision.ProvisionError) as e:
         sys.exit(str(e))
 
 
@@ -154,7 +164,13 @@ def _run(a) -> int:
 
 
 def _with_store(a, store, data_dir) -> int:
-    if a.cmd == "bootstrap":
+    if a.cmd == "provision":
+        policy = Policy.from_dict(json.load(open(a.policy))) if a.policy else None
+        legacy = open(a.legacy_token_file).read().strip() if a.legacy_token_file else None
+        _out(provision.provision(store, a.handover, a.admin_label, policy, a.service_label, legacy, a.owner,
+                                 data_dir))
+        print(f"tokens in {a.handover} (0600) - the provisioner stores them, then deletes the file", file=sys.stderr)
+    elif a.cmd == "bootstrap":
         policy = Policy.from_dict(json.load(open(a.policy))) if a.policy else None
         pid, token = _authority(store, policy).bootstrap(a.label)
         _out({"principal": pid, "token": token, "note": "shown once - store it now"})

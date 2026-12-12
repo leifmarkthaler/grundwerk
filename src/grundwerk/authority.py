@@ -202,12 +202,19 @@ class Authority:
     def _authenticate(self, txn: Txn, token: str) -> Tuple[Optional[Dict], Optional[Dict], str]:
         """(credential, principal, reason) - both None when not authenticated."""
         parsed = _parse(token)
-        if not parsed:
+        if parsed:
+            cid, secret = parsed
+            cred = txn.get("credentials", cid)
+            if not cred or cred.get("legacy") or not hmac.compare_digest(cred["verifier"], _verifier(secret)):
+                return None, None, "unknown credential"
+        elif isinstance(token, str) and 16 <= len(token) <= 512:
+            # an imported legacy token (an application's old shared token): found by its whole hash
+            found = sorted(txn.members(f"legacy:{_verifier(token)}"))
+            cred = txn.get("credentials", found[0]) if found else None
+            if not cred or not cred.get("legacy") or not hmac.compare_digest(cred["verifier"], _verifier(token)):
+                return None, None, "unknown credential"
+        else:
             return None, None, "malformed credential"
-        cid, secret = parsed
-        cred = txn.get("credentials", cid)
-        if not cred or not hmac.compare_digest(cred["verifier"], _verifier(secret)):
-            return None, None, "unknown credential"
         if cred.get("revoked_at") is not None:
             return None, None, "credential revoked"
         if cred.get("expires_at") is not None and self.clock() >= cred["expires_at"]:
@@ -513,10 +520,10 @@ class Authority:
 
     # record constructors (inside a write transaction)
 
-    def _new_principal(self, txn, kind, label, namespace, created_by) -> str:
+    def _new_principal(self, txn, kind, label, namespace, created_by, pid: Optional[str] = None) -> str:
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r}: one of {KINDS}")
-        pid = ids.new_id(kind)
+        pid = pid or ids.new_id(kind)
         txn.put("principals", pid, {"id": pid, "kind": kind, "label": label, "status": "active",
                                     "namespace": namespace, "created_at": self.clock(), "created_by": created_by})
         return pid
@@ -529,9 +536,10 @@ class Authority:
         return gid
 
     def _new_credential(self, txn, principal_id, scope: Optional[Scope], expires_at, created_by,
-                        ceiling: List[Tuple[Scope, Set[str]]]) -> Tuple[str, str]:
-        cid = ids.new_id("credential")
-        secret = secrets.token_urlsafe(32)
+                        ceiling: List[Tuple[Scope, Set[str]]], cid: Optional[str] = None,
+                        secret: Optional[str] = None) -> Tuple[str, str]:
+        cid = cid or ids.new_id("credential")
+        secret = secret or secrets.token_urlsafe(32)
         limit = scope or INSTALLATION
         bounded = [{"scope": inside.to_dict(), "roles": sorted(roles)}
                    for s, roles in ceiling for inside in [s.intersect(limit)] if inside is not None and roles]
