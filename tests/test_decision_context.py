@@ -627,6 +627,7 @@ def test_defect_v4_vectors(v):
 def test_defect_invalid_v4_vectors_do_not_verify_and_break_their_rule(bad):
     import base64
     body = hashing.strict_loads(base64.b64decode(bad["json_base64"]))
+    assert hashing.decision_hash_version(body["decision_hash"]) == "v4"   # a v4 decision - invalid by its rule
     assert not hashing.verify_decision(body)
     if bad["rule"] == "field missing":
         assert "context" not in body or "nonce" not in body
@@ -640,8 +641,9 @@ def test_defect_invalid_v4_vectors_do_not_verify_and_break_their_rule(bad):
         hashing.decision_hash(body, "v4")
 
 
-def test_defect_the_v4_vectors_agree_with_the_rfc_authors_javascript():
-    """The valid v4 vectors under the vendored canonicalize in Node (required in CI)."""
+def test_kept_the_v4_vectors_agree_with_the_rfc_authors_javascript():
+    """The valid v4 vectors under the vendored canonicalize in Node (required in CI) - no grundwerk code
+    involved, so it holds on any version."""
     import subprocess
     node = shutil.which("node")
     version = subprocess.run([node, "--version"], capture_output=True, text=True).stdout if node else ""
