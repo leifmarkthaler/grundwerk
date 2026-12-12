@@ -31,13 +31,15 @@ never about a judged credential), 400 invalid input, 409 a conflict (a name or d
 store is unavailable, migrating or awaiting recovery. A decision is an answer: 200 with its outcome in
 the body - only the caller's own failure is an HTTP error."""
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
-from . import names
+from . import hashing, names
 from .authority import Authority, NotAuthorized, Policy
 from .scope import Scope, ScopeError
 from .store import Conflict, Unavailable
@@ -63,6 +65,28 @@ class DecisionRequest(Strict):
     credential: str = Field(min_length=1, max_length=512)
     scope: ScopeIn = ScopeIn()
     roles: List[str] = Field(min_length=1, max_length=32)
+    context: Optional[Dict[str, Any]] = None       # v4 rules - checked by the authority (hashing.check_context)
+    nonce: Optional[str] = None
+
+
+# /v1/decisions reads its body itself (H): the size is bounded while reading (_BodyLimit), the
+# nesting by a linear scan before any JSON parser runs, then strict_loads, then the model. The
+# context's own depth limit is 4 (in a request: 5 with the request object); 8 leaves room.
+MAX_REQUEST_NESTING = 8
+_JSON_STRING = re.compile(rb'"(?:[^"\\]|\\.)*"', re.S)
+
+
+def _nesting_within(raw: bytes, limit: int) -> bool:
+    """Bracket depth of a JSON text, strings skipped - no recursion, no parsing."""
+    depth = 0
+    for b in _JSON_STRING.sub(b'""', raw).translate(None, delete=bytes(set(range(256)) - set(b"[]{}"))):
+        if b in (0x5B, 0x7B):
+            depth += 1
+            if depth > limit:
+                return False
+        else:
+            depth -= 1
+    return True
 
 
 class WhoamiRequest(Strict):
@@ -326,10 +350,28 @@ def create_app(authority: Authority, ca_path: Optional[str] = None, max_body: in
         return authority.authority_info(token)
 
     @app.post("/v1/decisions")
-    def decisions(body: DecisionRequest, token: str = Depends(caller)):
-        d = authority.decide_for(token, body.credential, body.scope.scope(), body.roles)
+    async def decisions(request: Request, token: str = Depends(caller)):
+        """Errors name the rule, never a value of the request (E)."""
+        raw = await request.body()
+        if not _nesting_within(raw, MAX_REQUEST_NESTING):
+            return JSONResponse(status_code=400, content={"error": f"request nested deeper than {MAX_REQUEST_NESTING}"})
+        try:
+            data = hashing.strict_loads(raw)
+        except (ValueError, RecursionError):
+            return JSONResponse(status_code=400, content={
+                "error": "request is not strict JSON (syntax, duplicate keys, NaN, Infinity, a number beyond a "
+                         "double, or invalid UTF-8)"})
+        try:
+            body = DecisionRequest.model_validate(data)
+        except ValidationError as e:
+            fields = sorted({str(x["loc"][0])[:64] for x in e.errors() if x.get("loc")})
+            return JSONResponse(status_code=422, content={
+                "error": f"invalid request: {e.error_count()} problem(s) in the field(s) "
+                         f"{', '.join(fields[:5])}{', ...' if len(fields) > 5 else ''}"})
+        d = await run_in_threadpool(authority.decide_for, token, body.credential, body.scope.scope(), body.roles,
+                                    body.context, body.nonce)
         if d.outcome == "unavailable":
-            raise HTTPException(503, d.reason)
+            return JSONResponse(status_code=503, content={"error": d.reason, "decision": d.to_dict()})
         return d.to_dict()
 
     @app.post("/v1/whoami")
