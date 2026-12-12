@@ -131,7 +131,7 @@ def recover(store: RedisStore, handover: str, acknowledge_grants: bool = False, 
 
 
 def _every_role(meta: Dict) -> List[str]:
-    apps = {d: Policy.from_dict(v) for d, v in (meta.get("policies") or {}).items()}
+    apps = {d: Policy.load(v) for d, v in (meta.get("policies") or {}).items()}
     pols = [infra_policy(apps), *apps.values()]
     return sorted(set().union(*(p.roles for p in pols)))
 

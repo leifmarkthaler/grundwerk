@@ -28,7 +28,9 @@ Rules (docs/design/identity-worker-pools-review.md, distributed-resources-review
   log, a decision or an export."""
 import hashlib
 import hmac
+import contextvars
 import math
+import re
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
@@ -50,6 +52,38 @@ INFRA_ROLES = ("grundwerk.node",          # a node agent: report its own heartbe
                "grundwerk.node.enroll",   # create enrollment codes
                "grundwerk.node.manage",   # disable, revoke, retire, re-enroll nodes
                "grundwerk.discover")      # discover nodes and resources
+
+
+# A policy domain is a machine identifier: ASCII lowercase letters, digits and '-', at least one
+# letter or digit, checked to its end (decision 0020; K2). Domains registered by 0.1.3 or earlier
+# passed `isalnum()`, which accepts letters and digits of every script: such a stored domain is still
+# loaded (legacy_domain_problem names it, `grundwerk doctor` reports it), never renamed.
+DOMAIN = re.compile(r"(?=.*[a-z0-9])[a-z0-9-]+")
+_LOADING = contextvars.ContextVar("grundwerk_policy_loading", default=False)
+
+
+def check_new_domain(domain) -> None:
+    """For a domain being registered: the ASCII rule."""
+    if not isinstance(domain, str) or not DOMAIN.fullmatch(domain):
+        raise ValueError(f"domain {domain!r}: ASCII lowercase letters, digits and '-' "
+                         f"(at least one letter or digit)")
+
+
+def _legacy_domain_ok(domain) -> bool:
+    """The rule of 0.1.3 and earlier - only for loading what a store already holds."""
+    return isinstance(domain, str) and bool(domain) and "." not in domain and domain == domain.lower() \
+        and all(c.isalpha() or c.isnumeric() or c == "-" for c in domain) \
+        and any(c != "-" for c in domain)              # == 0.1.3's domain.replace("-", "").isalnum()
+
+
+def legacy_domain_problem(domain) -> Optional[str]:
+    """Why a stored domain would not be accepted for registration today (None: it would)."""
+    try:
+        check_new_domain(domain)
+        return None
+    except ValueError:
+        odd = sorted({f"U+{ord(c):04X}" for c in str(domain) if not ("a" <= c <= "z" or "0" <= c <= "9" or c == "-")})
+        return f"not ASCII: {', '.join(odd)}" if odd else "not a valid domain"
 
 
 def domain_of(role: str) -> str:
@@ -78,9 +112,11 @@ class Policy:
     def __post_init__(self):
         frozen = MappingProxyType({str(r): frozenset(map(str, g)) for r, g in dict(self.administers).items()})
         object.__setattr__(self, "administers", frozen)
-        if not self.domain or "." in self.domain or not self.domain.replace("-", "").isalnum() \
-                or self.domain != self.domain.lower():
-            raise ValueError(f"domain {self.domain!r}: lowercase letters, digits and '-'")
+        if _LOADING.get():
+            if not _legacy_domain_ok(self.domain):
+                raise ValueError(f"stored domain {self.domain!r}: not a domain even by the rule of 0.1.3")
+        else:
+            check_new_domain(self.domain)
         foreign = sorted(r for r in self.roles if domain_of(r) != self.domain or r == self.domain + ".")
         if foreign:
             raise ValueError(f"roles outside the domain {self.domain!r}: {foreign} - every role is '{self.domain}.<name>'")
@@ -93,8 +129,19 @@ class Policy:
 
     @classmethod
     def from_dict(cls, d: Dict) -> "Policy":
+        """A policy given for registration or comparison: the domain must meet today's rule."""
         return cls(domain=d["domain"], administers=d["administers"], bootstrap_role=d["bootstrap_role"],
                    version=d["version"])
+
+    @classmethod
+    def load(cls, d: Dict) -> "Policy":
+        """A policy as a store (or a backup of one) holds it: a domain registered under the rule of
+        0.1.3 and earlier still loads - its digest, roles and decisions are unchanged."""
+        token = _LOADING.set(True)
+        try:
+            return cls.from_dict(d)
+        finally:
+            _LOADING.reset(token)
 
     @property
     def digest(self) -> str:
@@ -185,14 +232,14 @@ class Authority:
                                          f"- run `grundwerk migrate` (after a backup)")
         registered = meta.get("policies") or {}
         for domain, pol in self.expected.items():
-            if domain in registered and Policy.from_dict(registered[domain]).digest != pol.digest:
+            if domain in registered and Policy.load(registered[domain]).digest != pol.digest:
                 raise ValueError(f"the store's policy for {domain!r} is another one "
-                                 f"({Policy.from_dict(registered[domain]).version}); changing a policy is a migration")
+                                 f"({Policy.load(registered[domain]).version}); changing a policy is a migration")
 
     # ------------------------------------------------------------ the policies, read in the transaction
 
     def _policies(self, txn: Txn) -> Dict[str, Policy]:
-        apps = {d: Policy.from_dict(v) for d, v in (txn.meta().get("policies") or {}).items()}
+        apps = {d: Policy.load(v) for d, v in (txn.meta().get("policies") or {}).items()}
         return {**apps, INFRA: infra_policy(apps)}
 
     def _grantable(self, txn: Txn, role: str) -> Optional[FrozenSet[str]]:
@@ -479,6 +526,8 @@ class Authority:
                 raise ValueError("already bootstrapped")
             registered = dict(txn.meta().get("policies") or {})
             for domain, pol in self.expected.items():
+                if domain not in registered:
+                    check_new_domain(domain)
                 registered.setdefault(domain, pol.to_dict())
             txn.set_meta("policies", registered)
             pols = self._policies(txn)
@@ -505,6 +554,7 @@ class Authority:
         Returns the first administrator's (credential id, token)."""
         if policy.domain == INFRA:
             raise ValueError("the domain 'grundwerk' is Grundwerk's own")
+        check_new_domain(policy.domain)
 
         def op(txn, p, can, refuse):
             if not can.administer_infra(INSTALLATION):

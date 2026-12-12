@@ -131,7 +131,7 @@ def verify(path: str, full: bool = False, scratch: Optional[str] = None) -> Dict
             from .authority import Authority, Policy
             # opens: policies hold and the schema is readable - an older schema too (a backup taken
             # before a migration is of the old schema by definition; a newer one is still refused)
-            Authority(store, *[Policy.from_dict(v) for v in manifest["policies"].values()], for_migration=True)
+            Authority(store, *[Policy.load(v) for v in manifest["policies"].values()], for_migration=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return {**result, "level": "full"}
