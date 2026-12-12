@@ -108,6 +108,13 @@ Provisioning (A5, server-draft.md 8.1.3 and 8.4):
   service credential with the application's bootstrap role only - never `grundwerk.*`.
 - `owner.json` for lifecycle ownership.
 
+The client (A6):
+
+- `grundwerk.client.Client` / `AsyncClient` on httpx2: every API endpoint; unix socket or HTTPS (plain
+  http refused; internal CAs via a CA file); errors fail closed; no automatic retries; rollback
+  detection (a decision from an older revision of the same generation raises `RollbackDetected`).
+  Tested against the real API, including TLS with a temporary CA.
+
 Next (server-draft.md 8.7): A4 server API and the two policies
 (`grundwerk.*` infrastructure roles, Pydantic models), A5 atomic provisioning and legacy migration,
 A6 HTTPX client, A7 isolation tests, then the node registry.

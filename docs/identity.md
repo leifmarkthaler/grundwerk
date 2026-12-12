@@ -205,6 +205,22 @@ logging is off).
 401 unauthenticated, 403 refused (with the decision about the caller), 400 invalid, 409 conflict, 503
 unavailable, migrating or awaiting recovery.
 
+## The client
+
+`grundwerk.client.Client` and `AsyncClient` (httpx2) - what an application uses:
+
+```python
+from grundwerk.client import Client
+with Client(socket=".../api.sock", token=service_token) as gw:          # or url="https://...", verify=ca_file
+    d = gw.decide(user_token, Scope(namespace="research"), {"gleitzeit.runner"})
+```
+
+A unix socket locally, HTTPS remotely (plain `http://` refused; `verify` = the system trust store, a CA
+file or an SSL context - tested with an internal CA: trusted works, unknown is refused). Errors fail
+closed: 401/403 `NotAuthorized` (the decision about the caller), 503 and every connection failure
+`Unavailable`, 400 `ValueError`, 409 `Conflict`; no automatic retries. The client remembers the highest
+revision per (store, generation) and raises `RollbackDetected` for a decision from an older state.
+
 ## Command line
 
 `grundwerk init | serve | bootstrap | check | export | new-generation | backup | restore | recover |
