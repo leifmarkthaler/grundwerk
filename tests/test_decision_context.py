@@ -282,7 +282,8 @@ def test_defect_decision_hash_defaults_to_v4_and_versions_cannot_be_confused(wor
 def _v4(body):
     import hashlib
     import rfc8785
-    return "grundwerk:decision:v4:sha256:" + hashlib.sha256(b"grundwerk:decision:v4\x00" + rfc8785.dumps(body)).hexdigest()
+    rest = {k: v for k, v in body.items() if k != "decision_hash"}
+    return "grundwerk:decision:v4:sha256:" + hashlib.sha256(b"grundwerk:decision:v4\x00" + rfc8785.dumps(rest)).hexdigest()
 
 
 def test_defect_a_v4_decision_needs_both_fields_and_a_valid_context(world):
@@ -585,3 +586,79 @@ def test_defect_decisions_context_and_nonce_are_neither_stored_nor_logged(api, c
     out, err = capfd.readouterr()
     for text in (caplog.text, out, err):
         assert MARK not in text and NONCE not in text
+
+
+# ------------------------------------------------------------------ vectors (GW-C5; A, J)
+
+V4_PATH = os.path.join(os.path.dirname(__file__), "vectors", "decision-hash-v4.json")
+
+
+def _v4_vectors():
+    with open(V4_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_kept_the_v4_vector_file_covers_what_the_criteria_name():
+    data = _v4_vectors()
+    names = {v["name"] for v in data["vectors"]}
+    for needed in ("depth 4, objects", "depth 4, arrays", "depth 4, mixed", "null context and nonce",
+                   "4096 canonical bytes", "integer boundaries", "negative zero integer literal", "allowed, an operation's context",
+                   "denied", "unauthenticated", "unavailable", "requester refusal"):
+        assert needed in names, needed
+    bad = {b["name"] for b in data["invalid"]}
+    for needed in ("depth 5, objects", "depth 5, arrays", "depth 5, mixed", "float", "4097 canonical bytes", "lone surrogate"):
+        assert needed in bad, needed
+
+
+@pytest.mark.parametrize("v", _v4_vectors()["vectors"], ids=[v["name"] for v in _v4_vectors()["vectors"]])
+def test_defect_v4_vectors(v):
+    body = v["body"]
+    assert hashing.decision_hash_version(body["decision_hash"]) == "v4"
+    assert hashing.decision_hash(body, "v4") == v["decision_hash"] == _v4(body)
+    assert hashing.decision_canonical(body, "v4").decode("utf-8") == v["canonical_utf8"]
+    assert hashing.verify_decision(body)
+    assert hashing.verify_decision(hashing.strict_loads(json.dumps(body, ensure_ascii=True).encode()))
+    if "context_source_json" in v:                     # -0 read as an integer literal is 0
+        assert canon(hashing.strict_loads(v["context_source_json"].encode())) == canon(body["context"])
+
+
+@pytest.mark.parametrize("bad", _v4_vectors()["invalid"], ids=[b["name"] for b in _v4_vectors()["invalid"]])
+def test_defect_invalid_v4_vectors_do_not_verify_and_break_their_rule(bad):
+    import base64
+    body = hashing.strict_loads(base64.b64decode(bad["json_base64"]))
+    assert not hashing.verify_decision(body)
+    if bad["rule"] == "field missing":
+        assert "context" not in body or "nonce" not in body
+    elif bad["rule"].startswith("nonce"):
+        with pytest.raises(ValueError):
+            hashing.check_nonce(body["nonce"])
+    else:
+        with pytest.raises(ValueError):
+            hashing.check_context(body["context"])
+    with pytest.raises(ValueError):
+        hashing.decision_hash(body, "v4")
+
+
+def test_defect_the_v4_vectors_agree_with_the_rfc_authors_javascript():
+    """The valid v4 vectors under the vendored canonicalize in Node (required in CI)."""
+    import subprocess
+    node = shutil.which("node")
+    version = subprocess.run([node, "--version"], capture_output=True, text=True).stdout if node else ""
+    if not node or int(version.lstrip("v").split(".")[0] or 0) < 20:
+        pytest.skip("cross-language check: needs Node 20+")
+    script = os.path.join(os.path.dirname(__file__), "js", "check_vectors.mjs")
+    r = subprocess.run([node, script, V4_PATH], capture_output=True, text=True, timeout=60)
+    result = json.loads(r.stdout.strip().splitlines()[-1])
+    assert r.returncode == 0 and not result["failures"], result
+    assert result["checked"] == len(_v4_vectors()["vectors"]) and result["refused"] == 1
+    data = _v4_vectors()                                # and it is a real check
+    data["vectors"][0]["canonical_utf8"] = data["vectors"][0]["canonical_utf8"].replace("task.attempt", "task.attemps")
+    d = tempfile.mkdtemp(prefix="gw-v4-")
+    try:
+        tmp = os.path.join(d, "v.json")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        bad = subprocess.run([node, script, tmp], capture_output=True, text=True, timeout=60)
+        assert bad.returncode == 1 and json.loads(bad.stdout.strip().splitlines()[-1])["failures"]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)

@@ -1,4 +1,4 @@
-// Independent check of the decision-hash v3 vectors: the RFC 8785 author's JavaScript canonicalize
+// Independent check of the decision-hash v3 and v4 vectors (one file per run; the tag is in the file): the RFC 8785 author's JavaScript canonicalize
 // (vendored, tests only) and Node's crypto. Prints one JSON line; exit 1 on any disagreement.
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
