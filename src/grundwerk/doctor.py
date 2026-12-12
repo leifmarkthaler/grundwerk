@@ -56,6 +56,11 @@ def examine(client, authority_id: str, data_dir: Optional[str] = None) -> List[D
                   f"{schema} (this Grundwerk: {migrations.CURRENT})"))
     if meta.get("migrating"):
         out.append(_f("migration", "error", f"in progress: {meta.get('migration')} - writes are held"))
+    if schema == migrations.CURRENT:
+        from . import compat
+        from .store import RedisStore
+        found = compat.scan(RedisStore(client, authority_id))
+        out += found or [_f("compatibility", "ok", "no identifiers or names that 0.1.4 would refuse as new input")]
     if meta.get("recovery_required"):
         out.append(_f("recovery", "error", f"restored from a backup (revision {meta['recovery_required']['backup_revision']}) "
                                            f"- serves nothing until `grundwerk recover`"))
