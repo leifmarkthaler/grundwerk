@@ -71,12 +71,49 @@ def _decision(d: Dict) -> Decision:
     return out                      # a copy of its own, sharing nothing with the decision
 
 
+_OUTCOMES = ("allowed", "denied", "unauthenticated", "unavailable")
+
+
+def _is_str_list(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _malformed(d: Any) -> Optional[str]:
+    """Why a body is not a decision (None: it has a decision's structure) - checked before a Decision
+    is built from it, whatever its hash says: v4 hashes are not signatures (F2). Fields this version
+    does not know are allowed; known ones must have their type."""
+    if not isinstance(d, dict):
+        return "not an object"
+    if d.get("outcome") not in _OUTCOMES:
+        return "outcome missing or not one of allowed, denied, unauthenticated, unavailable"
+    if not isinstance(d.get("reason"), str):
+        return "reason missing or not a string"
+    if not isinstance(d.get("scope"), dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                         for k, v in d["scope"].items()):
+        return "scope missing or not an object of strings"
+    if not _is_str_list(d.get("roles_asked")):
+        return "roles_asked missing or not a list of strings"
+    for name in ("matched_grants", "matched_roles"):
+        if name in d and not _is_str_list(d[name]):
+            return f"{name} not a list of strings"
+    for name in ("principal", "store", "requester", "context"):
+        if d.get(name) is not None and not isinstance(d[name], dict):
+            return f"{name} not an object"
+    for name in ("domain", "policy_version", "policy_digest", "decision_hash", "nonce"):
+        if d.get(name) is not None and not isinstance(d[name], str):
+            return f"{name} not a string"
+    if "at" in d and (isinstance(d["at"], bool) or not isinstance(d["at"], (int, float))):
+        return "at not a number"
+    return None
+
+
 def _unbound(d: Any, expect) -> Optional[str]:
     """Why an answer is not the bound decision asked for (None: it is) - the request carried a
     context or nonce (I): a valid v4 hash, the context canonically equal (JCS), the nonce identical."""
     from . import hashing
-    if not isinstance(d, dict):
-        return "no decision"
+    why = _malformed(d)
+    if why is not None:
+        return f"not a decision ({why})"
     if hashing.decision_hash_version(d.get("decision_hash")) != "v4":
         return "not a v4 decision"
     if "context" not in d or "nonce" not in d:
@@ -95,11 +132,11 @@ def _unbound(d: Any, expect) -> Optional[str]:
 def _evidence(d: Any, expect, outcome: str) -> Optional[Decision]:
     """A decision attached to an error: as received when it is valid evidence (for a bound request:
     bound), otherwise a placeholder that says so - no hash, nothing received - never a lookalike."""
-    if expect is None:
-        return _decision(d) if isinstance(d, dict) else None
     if d is None:
         return None
-    why = _unbound(d, expect)
+    why = _malformed(d) if expect is None else _unbound(d, expect)
+    if why is not None and expect is None:
+        return Decision(outcome, f"evidence rejected: not a decision ({why})", {}, [])
     if why is None:
         return _decision(d)
     return Decision(outcome, f"evidence rejected: {why}", {}, [])
@@ -199,8 +236,9 @@ class _Core:
             why = _unbound(d, expect)
             if why is not None:
                 raise Unavailable(f"grundwerk: the answer is not the bound decision asked for - {why}")
-        if not isinstance(d, dict):
-            raise Unavailable("grundwerk: malformed response (not a decision)")
+        why = _malformed(d)
+        if why is not None:
+            raise Unavailable(f"grundwerk: malformed response - not a decision ({why})")
         return self._track(_decision(d))
 
 

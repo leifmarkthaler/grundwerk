@@ -31,8 +31,7 @@ never about a judged credential), 400 invalid input, 409 a conflict (a name or d
 store is unavailable, migrating or awaiting recovery. A decision is an answer: 200 with its outcome in
 the body - only the caller's own failure is an HTTP error."""
 import json
-import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -70,23 +69,64 @@ class DecisionRequest(Strict):
 
 
 # /v1/decisions reads its body itself (H): the size is bounded while reading (_BodyLimit), the
-# nesting by a linear scan before any JSON parser runs, then strict_loads, then the model. The
-# context's own depth limit is 4 (in a request: 5 with the request object); 8 leaves room.
+# nesting by a single linear scan before any JSON parser runs, then strict_loads, then the model -
+# all of it in a worker thread, off the event loop. The context's own depth limit is 4 (in a request:
+# 5 with the request object); 8 leaves room.
 MAX_REQUEST_NESTING = 8
-_JSON_STRING = re.compile(rb'"(?:[^"\\]|\\.)*"', re.S)
+
+
+def _scan_nesting(raw: bytes, limit: int) -> Tuple[bool, int]:
+    """(bracket depth of `raw` stays within `limit`, bytes examined). One pass over the bytes, each
+    looked at once, constant extra space; any byte sequence - malformed JSON, unterminated strings,
+    runs of backslashes or quotes, bytes that are not UTF-8 - takes time linear in its length. Strings
+    are skipped (a backslash escapes the next byte); brackets outside strings are counted. It judges
+    only the depth: validity is the strict parser's job."""
+    depth, in_string, escaped, examined = 0, False, False, 0
+    for b in raw:
+        examined += 1
+        if in_string:
+            if escaped:
+                escaped = False
+            elif b == 0x5C:                  # backslash
+                escaped = True
+            elif b == 0x22:                  # quote
+                in_string = False
+        elif b == 0x22:
+            in_string = True
+        elif b == 0x5B or b == 0x7B:         # [ {
+            depth += 1
+            if depth > limit:
+                return False, examined
+        elif b == 0x5D or b == 0x7D:         # ] }
+            depth -= 1
+    return True, examined
 
 
 def _nesting_within(raw: bytes, limit: int) -> bool:
-    """Bracket depth of a JSON text, strings skipped - no recursion, no parsing."""
-    depth = 0
-    for b in _JSON_STRING.sub(b'""', raw).translate(None, delete=bytes(set(range(256)) - set(b"[]{}"))):
-        if b in (0x5B, 0x7B):
-            depth += 1
-            if depth > limit:
-                return False
-        else:
-            depth -= 1
-    return True
+    return _scan_nesting(raw, limit)[0]
+
+
+_KNOWN_FIELDS = frozenset({"credential", "scope", "roles", "context", "nonce"})
+
+
+def _decision_request(raw: bytes):
+    """The body of /v1/decisions: a DecisionRequest, or (status, error) - errors name the rule, never
+    a value or a field name the caller chose (E, F3)."""
+    if not _nesting_within(raw, MAX_REQUEST_NESTING):
+        return 400, f"request nested deeper than {MAX_REQUEST_NESTING}"
+    try:
+        data = hashing.strict_loads(raw)
+    except (ValueError, RecursionError):
+        return 400, ("request is not strict JSON (syntax, duplicate keys, NaN, Infinity, a number beyond a "
+                     "double, or invalid UTF-8)")
+    try:
+        return DecisionRequest.model_validate(data)
+    except ValidationError as e:
+        known = sorted({str(x["loc"][0]) for x in e.errors() if x.get("loc") and x["loc"][0] in _KNOWN_FIELDS})
+        unknown = any(x.get("loc") and x["loc"][0] not in _KNOWN_FIELDS for x in e.errors())
+        what = ([f"field {', '.join(known)}"] if known else []) + (["unknown field(s)"] if unknown else [])
+        return 422, (f"invalid request: {e.error_count()} problem(s) - " + ("; ".join(what) or "the body") +
+                     " (fields: credential, scope, roles, context, nonce)")
 
 
 class WhoamiRequest(Strict):
@@ -353,21 +393,9 @@ def create_app(authority: Authority, ca_path: Optional[str] = None, max_body: in
     async def decisions(request: Request, token: str = Depends(caller)):
         """Errors name the rule, never a value of the request (E)."""
         raw = await request.body()
-        if not _nesting_within(raw, MAX_REQUEST_NESTING):
-            return JSONResponse(status_code=400, content={"error": f"request nested deeper than {MAX_REQUEST_NESTING}"})
-        try:
-            data = hashing.strict_loads(raw)
-        except (ValueError, RecursionError):
-            return JSONResponse(status_code=400, content={
-                "error": "request is not strict JSON (syntax, duplicate keys, NaN, Infinity, a number beyond a "
-                         "double, or invalid UTF-8)"})
-        try:
-            body = DecisionRequest.model_validate(data)
-        except ValidationError as e:
-            fields = sorted({str(x["loc"][0])[:64] for x in e.errors() if x.get("loc")})
-            return JSONResponse(status_code=422, content={
-                "error": f"invalid request: {e.error_count()} problem(s) in the field(s) "
-                         f"{', '.join(fields[:5])}{', ...' if len(fields) > 5 else ''}"})
+        body = await run_in_threadpool(_decision_request, raw)          # off the event loop
+        if isinstance(body, tuple):
+            return JSONResponse(status_code=body[0], content={"error": body[1]})
         d = await run_in_threadpool(authority.decide_for, token, body.credential, body.scope.scope(), body.roles,
                                     body.context, body.nonce)
         if d.outcome == "unavailable":

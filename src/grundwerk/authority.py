@@ -176,6 +176,8 @@ class Decision:
     requester: Optional[Dict] = None               # decide_for: who asked {principal, matched_grants}
     # v4 (0.1.5): the caller's context and nonce, echoed - never evaluated. The context is held as a
     # read-only deep snapshot (shares nothing with the caller's objects); to_dict() gives plain copies.
+    # The Decision itself is a mutable dataclass: a field can be reassigned (assigning `context`
+    # stores a new snapshot) - after which the decision no longer verifies. Full immutability deferred.
     context: Optional[Mapping] = None
     nonce: Optional[str] = None
     at: float = 0.0

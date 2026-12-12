@@ -9,8 +9,11 @@ freeze (criteria GW-C1 to GW-C8; design: docs/decision-context-0.1.5.md). Specif
 - **Context and nonce.** `check`, `decide_for`, `POST /v1/decisions` and both clients' `decide` take an
   optional `context` (a JSON object) and `nonce` (base64url, 22-64 characters). Every outcome echoes
   them in canonical form - allowed, denied, unauthenticated, unavailable, and the requester refusals.
-  They are never evaluated, and Grundwerk neither stores nor logs them. The decision holds a read-only
-  deep copy of the context. Single use of a nonce is the caller's duty.
+  They are never evaluated, and Grundwerk neither stores nor logs them. The context inside a decision
+  is an immutable snapshot (read-only mappings and tuples, sharing nothing with the caller's objects);
+  `to_dict()` and the client's `received` return plain copies. The `Decision` object itself stays a
+  mutable dataclass - its fields can be reassigned (a changed decision no longer verifies); full
+  immutability is deferred. Single use of a nonce is the caller's duty.
 - **Decision hash v4** (`grundwerk:decision:v4:sha256:...`) for every new decision, with `context` and
   `nonce` always present (`null` when not given). Its bounds - 4096 canonical bytes, depth 4 (objects
   and arrays), 32 keys per object and 64 in all, keys `[a-z0-9_.-]{1,64}`, 32 array elements, strings
@@ -20,11 +23,14 @@ freeze (criteria GW-C1 to GW-C8; design: docs/decision-context-0.1.5.md). Specif
   pass `"v3"` for a v3 hash. Verification is unaffected (it reads the version from the hash).
 - **Invalid context or nonce is an error** (`ValueError`, HTTP 400/422) before any transaction - never
   a decision.
-- **`/v1/decisions`** bounds the request before parsing (size while reading, bracket nesting by a scan
-  without recursion), parses strictly (duplicate keys, NaN, numbers beyond a double refused), and its
-  errors name the rule, never a value of the request. A 503 carries the `unavailable` decision when
+- **`/v1/decisions`** bounds the request before parsing (size while reading; bracket nesting by a single
+  pass, linear in the body's length for any bytes), parses strictly (duplicate keys, NaN, numbers beyond
+  a double refused) - all in a worker thread, off the event loop - and its errors name the rule, never
+  a value or a field name of the request. A 503 carries the `unavailable` decision when
   there is one.
-- **The clients** accept a bound request's answer only with a valid v4 hash, the context canonically
+- **The clients** check that an answer has a decision's structure (required fields, types, one of the
+  four outcomes) before using it - a hash alone does not make a decision - and accept a bound request's
+  answer only with a valid v4 hash, the context canonically
   equal and the nonce identical - otherwise `Unavailable`; evidence attached to 401/403/503 errors is
   checked the same way (a placeholder `evidence rejected: ...` when it fails). A 422 to a bound request
   (a server before 0.1.5) is `Unavailable`. `Unavailable.decision` carries an attached decision.

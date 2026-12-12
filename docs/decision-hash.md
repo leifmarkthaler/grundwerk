@@ -99,11 +99,17 @@ checks the format only.
 An invalid context or nonce in a request is **refused as an error** - `ValueError` in Python, 400 or
 422 over HTTP - before any transaction; never coerced, truncated or normalized, never turned into a
 decision of any outcome. Over HTTP, `/v1/decisions` also bounds its request before parsing it: the
-body size while reading (1 MiB by default), the bracket nesting (at most 8, outside strings) by a scan
-without recursion, then a strict parse (duplicate keys, NaN, Infinity, numbers beyond a double and
-invalid UTF-8 refused).
+body size while reading (1 MiB by default), the bracket nesting (at most 8, outside strings) by a
+single pass over the bytes, linear in their length for any input, then a strict parse (duplicate keys,
+NaN, Infinity, numbers beyond a double and invalid UTF-8 refused) - off the event loop.
 
 ### The echo, and how to compare it
+
+In Python, the context inside a `Decision` is an **immutable snapshot**: read-only mappings and tuples,
+sharing nothing with the objects the caller passed (changing those afterwards changes nothing).
+`to_dict()` and the client's `received` give plain copies. The `Decision` object itself is an ordinary
+mutable dataclass - its fields can be reassigned, and a changed decision no longer verifies. Keep and
+compare the received body, not a modified object.
 
 The decision carries the context **in canonical form**: the value as parsed, so key order and
 whitespace are not preserved and `-0` (an integer literal) becomes `0`. Compare canonically:
@@ -112,8 +118,10 @@ whitespace are not preserved and `-0` (an integer literal) becomes `0`. Compare 
 JCS(context sent) == JCS(context in the decision)     and     nonce sent == nonce in the decision
 ```
 
-The grundwerk client does this for you: when you pass `context` and/or `nonce`, `decide` accepts an
-answer only if it carries a valid v4 hash, the canonically equal context and the identical nonce -
+The grundwerk client does this for you: every answer must first have a decision's structure (the
+required fields `outcome` - one of the four -, `reason`, `scope`, `roles_asked`, and the known fields
+with their types); v4 hashes are not signatures, so a correctly hashed body is not yet a decision.
+When you pass `context` and/or `nonce`, `decide` accepts an answer only if it carries a valid v4 hash, the canonically equal context and the identical nonce -
 otherwise it raises `Unavailable`, never returning an unbound decision. Evidence attached to errors is
 checked the same way: the decision in a 401/403 (`NotAuthorized.decision`) or a 503
 (`Unavailable.decision`) is the received one only if it passes; otherwise a placeholder whose reason

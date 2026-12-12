@@ -791,3 +791,138 @@ def test_compat_a_0_1_5_client_refuses_a_bound_request_to_a_0_1_4_server(v014, c
         if aid:
             for k in client.scan_iter("{gw:" + aid + "}*"):
                 client.delete(k)
+
+
+# ------------------------------------------------------------------ remediation of 9bd3f58 (F1, F2, F3)
+
+MIB = 1024 * 1024
+HOSTILE = {                                            # each 1 MiB, within the body limit
+    "only quotes": b'"' * MIB,
+    "only backslashes": b"\\" * MIB,
+    "alternating backslash quote": b'\\"' * (MIB // 2),
+    "escaped quotes, never closed (the auditor's F1)": b'{"a": "' + b'\\"' * ((MIB - 7) // 2),
+    "quote backslash pairs": b'"\\' * (MIB // 2),
+    "a string never closed": b'{"a": "' + b"x" * (MIB - 7),
+    "bytes that are not UTF-8": bytes(range(128, 256)) * (MIB // 128),
+    "balanced brackets, shallow": b"[]" * (MIB // 2),
+}
+
+
+@pytest.mark.parametrize("name", sorted(HOSTILE))
+def test_defect_the_nesting_scan_is_linear_for_any_bytes(name):
+    """F1: one pass, each byte once (structural, no clock), and 1 MiB in well under a second."""
+    import time
+    from grundwerk.server import MAX_REQUEST_NESTING, _scan_nesting
+    raw = HOSTILE[name]
+    start = time.perf_counter()
+    within, examined = _scan_nesting(raw, MAX_REQUEST_NESTING)
+    elapsed = time.perf_counter() - start
+    assert within and examined == len(raw)
+    assert elapsed < 1.0, elapsed
+
+
+def test_defect_the_nesting_scan_stops_at_the_limit():
+    from grundwerk.server import _scan_nesting
+    assert _scan_nesting(b"[" * MIB, 8) == (False, 9)
+    assert _scan_nesting(b'{"a": "[[[[[[[[[[[[" , "b": [[[]]]}', 4) == (True, 35)    # brackets in a string do not count
+    assert _scan_nesting(b'{"a": "\\\\", "b": [[[[]]]]}', 4)[0] is False      # an escaped backslash ends no string
+    assert _scan_nesting(b'{"a": "\\"[[[[[[[[[["}', 2)[0] is True               # an escaped quote does not end it
+
+
+@pytest.mark.parametrize("name", ["escaped quotes, never closed (the auditor's F1)", "only backslashes",
+                                  "a string never closed"])
+def test_defect_a_hostile_body_is_refused_quickly_before_authentication(api, name):
+    import time
+    start = time.perf_counter()
+    r = api(raw=HOSTILE[name][: MIB - 64], token="not-a-real-token")
+    assert r.status_code in (400, 401, 413) and time.perf_counter() - start < 5.0
+
+
+def test_defect_hostile_requests_do_not_monopolize_the_service(served):
+    """F1 at the HTTP level, through the service's uvicorn: while hostile bodies are processed, a
+    concurrent /v1/health is answered promptly."""
+    import threading
+    import time
+    import httpx2
+    sock, w = served
+    body = HOSTILE["escaped quotes, never closed (the auditor's F1)"][: MIB - 64]
+    done = []
+
+    def hostile():
+        with httpx2.Client(transport=httpx2.HTTPTransport(uds=sock), base_url="http://grundwerk", timeout=120) as c:
+            done.append(c.post("/v1/decisions", content=body,
+                               headers={"Authorization": "Bearer not-a-real-token"}).status_code)
+    threads = [threading.Thread(target=hostile) for _ in range(4)]
+    for t in threads:
+        t.start()
+    time.sleep(0.05)
+    with httpx2.Client(transport=httpx2.HTTPTransport(uds=sock), base_url="http://grundwerk", timeout=10) as c:
+        for _ in range(5):
+            start = time.perf_counter()
+            assert c.get("/v1/health").status_code == 200
+            assert time.perf_counter() - start < 1.0
+    for t in threads:
+        t.join(60)
+    assert len(done) == 4 and all(s in (400, 401, 413) for s in done), done
+
+
+def test_defect_a_422_names_no_field_the_caller_chose(api):
+    """F3: unknown top-level fields are counted, not named."""
+    w = api.world
+    r = api({**_req(w), MARK: 1, "x" + MARK: 2, "roles": "not-a-list"})
+    assert r.status_code == 422 and MARK not in r.text and "unknown field" in r.text and "roles" in r.text
+
+
+def _malformed(world):
+    """Correctly hashed v4 bodies carrying the asked context and nonce, but not decisions (F2)."""
+    good = _answer(world)
+    base = {k: v for k, v in good.items() if k != "decision_hash"}
+    cases = {"only context, nonce and hash (the auditor's F2)": {"context": CTX, "nonce": NONCE},
+             "outcome not one of the four": {**base, "outcome": "maybe"},
+             "outcome of the wrong type": {**base, "outcome": 1},
+             "scope not an object": {**base, "scope": ["ns-a"]},
+             "roles_asked a string": {**base, "roles_asked": "test.runner"},
+             "reason missing": {k: v for k, v in base.items() if k != "reason"},
+             "at a string": {**base, "at": "now"},
+             "principal a list": {**base, "principal": ["x"]},
+             "store a string": {**base, "store": "s"},
+             "matched_grants with a number": {**base, "matched_grants": [1]}}
+    return {name: {**body, "decision_hash": _v4(body)} for name, body in cases.items()}
+
+
+@pytest.mark.parametrize("async_", [False, True])
+@pytest.mark.parametrize("status", [200, 503, 401, 403])
+def test_defect_a_correctly_hashed_malformed_decision_fails_closed(world, async_, status):
+    import httpx2
+    for name, body in _malformed(world).items():
+        assert hashing.verify_decision(body), name          # the hash alone does not make a decision
+        payload = body if status == 200 else {"error": "refused", "decision": body}
+        c = _stub(lambda r, payload=payload: httpx2.Response(status, json=payload), async_)
+        try:
+            if async_:
+                asyncio.run(c.decide(world.alice_token, NS, {"test.runner"}, context=CTX, nonce=NONCE))
+            else:
+                c.decide(world.alice_token, NS, {"test.runner"}, context=CTX, nonce=NONCE)
+            raised = None
+        except Exception as e:  # noqa: BLE001 - the point: which exception, never an unexpected one
+            raised = e
+        if status == 200:
+            assert isinstance(raised, Unavailable), (name, repr(raised))
+        else:
+            assert isinstance(raised, Unavailable if status == 503 else NotAuthorized), (name, repr(raised))
+            ev = raised.decision
+            assert ev is None or (ev.decision_hash is None and ev.received is None
+                                  and ev.reason.startswith("evidence rejected")), (name, status, ev)
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, 503])
+def test_defect_an_unbound_request_fails_closed_on_a_malformed_decision(world, status):
+    import httpx2
+    for name, body in _malformed(world).items():
+        payload = body if status == 200 else {"error": "refused", "decision": body}
+        c = _stub(lambda r, payload=payload: httpx2.Response(status, json=payload))
+        with pytest.raises(Unavailable if status in (200, 503) else NotAuthorized) as e:
+            c.decide(world.alice_token, NS, {"test.runner"})
+        if status != 200:
+            ev = e.value.decision
+            assert ev is None or ev.reason.startswith("evidence rejected"), (name, ev)
