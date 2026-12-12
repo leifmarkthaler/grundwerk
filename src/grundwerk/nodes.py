@@ -54,7 +54,7 @@ class _Descriptor(BaseModel):
     @classmethod
     def _plain(cls, v, info):
         if isinstance(v, str) and info.field_name != "kind":
-            if "://" in v or "@" in v or not _SAFE.match(v):
+            if "://" in v or "@" in v or not _SAFE.fullmatch(v):
                 raise ValueError(f"{info.field_name}: plain names only (letters, digits, ' ._:+/-'; no URLs, "
                                  f"no '@') - descriptors never carry connection strings or secrets")
         return v
@@ -164,7 +164,7 @@ class Registry:
         installation; one bound to an existing node (re-enrollment) needs `grundwerk.node.manage`."""
         if not isinstance(expires_in, (int, float)) or not math.isfinite(expires_in) or not 0 < expires_in <= 86400:
             raise ValueError("expires_in: seconds above 0, at most 24 hours")
-        if not isinstance(label, str) or not _SAFE.match(label):
+        if not isinstance(label, str) or not _SAFE.fullmatch(label):
             raise ValueError("label: plain name")
 
         def op(txn, p, can, refuse):
