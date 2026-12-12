@@ -39,13 +39,17 @@ from . import hashing, ids
 from .scope import INSTALLATION, Scope
 from .store import Conflict, Store, Txn, Unavailable
 
-KINDS = ("human", "service", "worker")
+KINDS = ("human", "service", "worker", "node")    # node: a machine enrolled at this authority (decision 0012)
 TOKEN_PREFIX = "gw"
 
 
 INFRA = "grundwerk"                      # the reserved domain of Grundwerk's own roles
 INFRA_VERSION = "grundwerk-infra/1"
 INFRA_ADMIN = "grundwerk.admin"
+INFRA_ROLES = ("grundwerk.node",          # a node agent: report its own heartbeats and descriptors
+               "grundwerk.node.enroll",   # create enrollment codes
+               "grundwerk.node.manage",   # disable, revoke, retire, re-enroll nodes
+               "grundwerk.discover")      # discover nodes and resources
 
 
 def domain_of(role: str) -> str:
@@ -105,7 +109,7 @@ def infra_policy(domains: Iterable[str] = ()) -> Policy:
     """Grundwerk's own policy - code, not configuration: `grundwerk.admin` administers the
     infrastructure roles, including one decider role per registered application domain."""
     deciders = {f"{INFRA}.decide.{d}" for d in domains}
-    return Policy(domain=INFRA, administers={INFRA_ADMIN: {INFRA_ADMIN} | deciders},
+    return Policy(domain=INFRA, administers={INFRA_ADMIN: {INFRA_ADMIN, *INFRA_ROLES} | deciders},
                   bootstrap_role=INFRA_ADMIN, version=INFRA_VERSION)
 
 
@@ -389,6 +393,7 @@ class Authority:
 
     def _capabilities(self, txn, cred, p):
         admin = self._admin_scopes(txn, cred, p)
+        usable = self._usable(txn, cred, p)
 
         class Can:
             @staticmethod
@@ -402,6 +407,11 @@ class Authority:
             @staticmethod
             def grant(role: str, scope: Scope) -> bool:           # role's own domain decides
                 return any(s.contains(scope) and role in grantable for s, grantable, _ in admin)
+
+            @staticmethod
+            def hold(roles, scope: Scope) -> bool:                # holds one of `roles` on a containing scope
+                wanted = {roles} if isinstance(roles, str) else set(roles)
+                return any(g["role"] in wanted and g["usable_scope"].contains(scope) for g in usable)
 
             ceiling = [(s, grantable) for s, grantable, _ in admin]
         return Can

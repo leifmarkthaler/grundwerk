@@ -112,6 +112,8 @@ def recover(store: RedisStore, handover: str, acknowledge_grants: bool = False, 
                                                                "roles": every_role}],
                 "created_at": clock(), "created_by": "recovery", "expires_at": None, "revoked_at": None})
             txn.index_add(f"credentials_of:{c['principal']}", c["credential_id"])
+        from .nodes import Registry
+        inventory = Registry.recovery_inventory(txn, clock, credentials_revoked=not keep_credentials)
         generation = ids.new_id("generation")
         txn.set_meta("generation", generation)
         txn.set_meta("recovery_required", None)
@@ -122,8 +124,8 @@ def recover(store: RedisStore, handover: str, acknowledge_grants: bool = False, 
                              "restored_at": pending["restored_at"], "generation": generation,
                              "revoked": revoked, "kept_credentials": keep_credentials,
                              "grants_acknowledged_as_of_backup": True,
-                             "issued": sorted(new_ids)}})
-        return {"generation": generation, "revoked": revoked, "issued": sorted(new_ids)}
+                             "issued": sorted(new_ids), "nodes": inventory}})
+        return {"generation": generation, "revoked": revoked, "issued": sorted(new_ids), "nodes": inventory}
     result = store.run(finish, write=True, recovery=True)
     return {**result, "handover": handover, "kept_credentials": keep_credentials}
 
