@@ -81,8 +81,8 @@ def test_full_verification_refuses_an_older_redis_than_the_source(world, tmp_pat
     local = _version(os.popen("redis-server --version").read().split("v=")[1].split()[0])
     if local >= _version(summary["redis_version"]):
         pytest.skip("the local redis-server is not older than the test server")
-    with pytest.raises(ValueError, match="older than the archive"):
-        archive.verify(out, full=True)
+    with pytest.raises(archive.FullVerificationUnavailable, match="older than the archive"):
+        archive.verify(out, full=True)        # a limit of this environment, not a finding about the archive
 
 
 def test_a_changed_archive_is_detected(world, tmp_path):
