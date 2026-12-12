@@ -279,9 +279,10 @@ def test_the_vendored_javascript_keeps_its_license_and_attribution():
 
 
 def test_grundwerk_is_mit_and_the_vendored_code_keeps_apache():
-    root = os.path.dirname(HERE)
-    assert open(os.path.join(root, "LICENSE"), encoding="utf-8").read().startswith("MIT License")
-    import tomllib
-    meta = tomllib.load(open(os.path.join(root, "pyproject.toml"), "rb"))["project"]
-    assert meta["license"] == "MIT" and meta["license-files"] == ["LICENSE"]
+    """From the installed package's metadata - true for the repository's editable install and for a
+    wheel tested from a copy of tests/."""
+    import importlib.metadata as md
+    assert md.metadata("grundwerk")["License-Expression"] == "MIT"
+    licenses = [f for f in md.distribution("grundwerk").files or [] if f.name == "LICENSE"]
+    assert len(licenses) == 1 and licenses[0].read_text(encoding="utf-8").startswith("MIT License")
     assert "Apache License" in open(os.path.join(HERE, "js", "canonicalize", "LICENSE"), encoding="utf-8").read(200)
