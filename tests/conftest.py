@@ -54,3 +54,22 @@ def auth(make_store):
     a = Authority(make_store(), POLICY)
     a.admin_id, a.admin = a.bootstrap("root")
     return a
+
+
+# In CI (GRUNDWERK_CI=1) a skipped test is a failure - except the Docker isolation tests, which run in
+# their own job: a missing Redis or redis-server must not pass as "skipped" (decision 0014).
+_ALLOWED_SKIPS = ("isolation tests",)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if os.environ.get("GRUNDWERK_CI") != "1":
+        return
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    unexpected = [r for r in (reporter.stats.get("skipped", []) if reporter else [])
+                  if not any(a in str(r.longrepr) for a in _ALLOWED_SKIPS)]
+    if unexpected:
+        if reporter:
+            reporter.write_line(f"GRUNDWERK_CI: {len(unexpected)} unexpected skips - failing", red=True)
+            for r in unexpected[:10]:
+                reporter.write_line(f"  {r.nodeid}: {r.longrepr}")
+        session.exitstatus = 1

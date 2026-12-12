@@ -1,6 +1,6 @@
 # Grundwerk with its own redis-server - and, for the isolation tests, two OS users: grundwerk (the
 # service) and gleitzeit (a client in the group allowed to use the API socket).
-FROM python:3.12-slim
+FROM python:3.11-slim-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends redis-server \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd -g 1500 grundwerk-clients \

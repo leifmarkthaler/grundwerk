@@ -15,6 +15,8 @@ keywords = ["identity", "access control", "infrastructure", "resources"]
 classifiers = [
     "Development Status :: 1 - Planning",
     "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
 ]
 
 # Core: Redis is Grundwerk's store (decision 0007), httpx2 its client, pydantic its models (0009).

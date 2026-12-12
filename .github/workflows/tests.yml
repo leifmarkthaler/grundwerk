@@ -1,0 +1,61 @@
+name: tests
+
+# Decision 0014: Linux (x86-64, ARM64) and macOS on Apple Silicon. Every test needs a real Redis -
+# a skip counts as a failure here (GRUNDWERK_CI=1), except the Docker isolation tests.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, python: "3.11"}        # Linux x86-64, oldest supported Python
+          - {os: ubuntu-24.04, python: "3.13"}
+          - {os: ubuntu-24.04-arm, python: "3.12"}    # Linux ARM64
+          - {os: macos-15, python: "3.12"}            # macOS, Apple Silicon (arm64)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: redis-server
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q redis-server
+            sudo systemctl stop redis-server || true
+          else
+            brew install redis
+          fi
+          redis-server --version
+          redis-server --port 6396 --save '' --appendonly no --daemonize yes
+      - name: architecture
+        run: uname -sm && python -c "import platform; print(platform.machine())"
+      - name: install
+        run: uv venv && uv pip install -e ".[server,test]"
+      - name: tests
+        env:
+          GRUNDWERK_CI: "1"
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rs
+
+  isolation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: install
+        run: uv venv && uv pip install -e ".[server,test]"
+      - name: isolation (Docker, both directions)
+        env:
+          GRUNDWERK_ISOLATION: "1"
+        run: uv run --no-sync pytest -q -p no:cacheprovider -rs tests/test_isolation.py
