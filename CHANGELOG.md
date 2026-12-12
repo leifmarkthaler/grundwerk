@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.1 - 2026-12-12
+
+The decision hash as a documented contract, so an application can keep a decision as evidence and
+verify it offline (`docs/decision-hash.md`). No change to how decisions are made or hashed - every
+0.1.0 decision hash is the same in 0.1.1.
+
+- `docs/decision-hash.md`: what the hash shows (content consistency, not who issued it), the exact
+  calculation (canonical JSON, Unicode, numbers, timestamps), how to keep a decision so that it still
+  verifies, and how the format evolves (a new tag, named in the hash).
+- `grundwerk.hashing.decision_hash(body)` and `verify_decision(body)`; non-finite numbers refused.
+- The client keeps the decision body as received (`Decision.received`), including fields a newer
+  server added - `to_dict()` holds only the fields this version knows.
+- Fixed test vectors computed without grundwerk (`tests/vectors/decision-hash-v2.json`), checked by
+  grundwerk and by an independent implementation; live and client-received decisions verify.
+
 ## 0.1.0 - 2026-12-12
 
 The first usable release: Grundwerk's identity authority and its distributed node registry, for

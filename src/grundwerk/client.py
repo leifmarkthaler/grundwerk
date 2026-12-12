@@ -41,7 +41,9 @@ class RollbackDetected(Unavailable):
 
 
 def _decision(d: Dict) -> Decision:
-    return Decision(**{k: d.get(k) for k in Decision.__dataclass_fields__ if k in d})
+    out = Decision(**{k: d.get(k) for k in Decision.__dataclass_fields__ if k in d})
+    out.received = dict(d)          # the whole body - fields this version does not know included
+    return out
 
 
 def _scope(scope: Optional[Union[Scope, Dict]]) -> Dict:

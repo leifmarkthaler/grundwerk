@@ -8,7 +8,7 @@ from .scope import INSTALLATION, Scope, ScopeError
 from .store import Conflict, RedisStore, Unavailable
 from . import archive, ids, migrations, recovery
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = ["Authority", "Decision", "NotAuthorized", "Policy", "Scope", "ScopeError", "INSTALLATION",
            "RedisStore", "Unavailable", "Conflict", "ids", "migrations", "archive", "recovery", "__version__"]

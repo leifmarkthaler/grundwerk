@@ -130,6 +130,10 @@ class Decision:
     at: float = 0.0
     decision_hash: Optional[str] = None
 
+    # The decision as the client received it (every field, also ones a newer server added) - what to
+    # keep as evidence and verify with hashing.verify_decision. Not a field: not part of the hash.
+    received = None
+
     @property
     def allowed(self) -> bool:
         return self.outcome == "allowed"
@@ -280,9 +284,7 @@ class Authority:
         return self._seal(self._judge(txn, d, cred, p, scope, roles))
 
     def _seal(self, d: Decision) -> Decision:
-        body = d.to_dict()
-        body.pop("decision_hash", None)
-        d.decision_hash = hashing.digest("grundwerk:decision:v2", body)
+        d.decision_hash = hashing.decision_hash(d.to_dict())
         return d
 
     # ------------------------------------------------------------ the check

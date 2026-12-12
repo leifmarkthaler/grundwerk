@@ -76,7 +76,8 @@ scope - a requester without it is refused and learns nothing that depends on the
 
 A decision is evidence: the principal `(authority_id, id, kind)`, the matched grants and roles, the
 domain and its policy's version and digest, the requester (for `decide_for`), and the state it used - `(authority_id, store_id, generation,
-revision)` - with a hash over all of it. Credential, principal, memberships and grants are read in
+revision)` - with a hash over all of it ([the decision hash](decision-hash.md): how to keep a decision
+and verify it offline; it shows content consistency, not who issued it). Credential, principal, memberships and grants are read in
 one consistent transaction: a decision never mixes two states (tested under concurrent changes,
 and shown to fail when the consistency check is removed).
 
