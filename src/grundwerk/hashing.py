@@ -4,6 +4,7 @@ of a record - not who wrote it, not that it is current."""
 import hashlib
 import hmac
 import json
+import re
 from typing import Any, Mapping, Optional
 
 
@@ -84,6 +85,115 @@ def verify_decision(body: Mapping[str, Any]) -> bool:
         return version is not None and hmac.compare_digest(h, decision_hash(body, version))
     except (TypeError, ValueError, AttributeError):
         return False
+
+
+# ---------------------------------------------------------------- context and nonce (v4; docs/decision-hash.md)
+#
+# The bounds are part of decision hash v4 and frozen with its tag: a v4 decision whose context or
+# nonce breaks them does not verify, so changing any of them is a new tag. Every rule is about code
+# points and fixed ranges - none depends on the Unicode database (a verifier on any Python agrees).
+
+CONTEXT_MAX_BYTES = 4096            # of the RFC 8785 (UTF-8) serialization of the context
+CONTEXT_MAX_DEPTH = 4               # objects and arrays are one level each; the context object is 1
+CONTEXT_MAX_KEYS_PER_OBJECT = 32
+CONTEXT_MAX_KEYS = 64               # in the whole context, nested objects included
+CONTEXT_MAX_ARRAY = 32
+CONTEXT_MAX_STRING = 512            # code points
+CONTEXT_MAX_INT = 2 ** 53 - 1
+_CONTEXT_KEY = re.compile(r"[a-z0-9_.-]{1,64}")
+_NONCE = re.compile(r"[A-Za-z0-9_-]{22,64}")
+# U+0000-U+001F, U+007F, U+0080-U+009F - written as ranges, not as a Unicode category
+_REFUSED_CHARACTERS = re.compile("[\u0000-\u001f\u007f\u0080-\u009f]")
+
+
+class ContextError(ValueError):
+    """A context or nonce outside the v4 rules - an error, never a decision. Its message names the
+    rule, never the value."""
+
+
+def _context_string(s: str) -> str:
+    if len(s) > CONTEXT_MAX_STRING:
+        raise ContextError(f"context: a string longer than {CONTEXT_MAX_STRING} code points")
+    if _REFUSED_CHARACTERS.search(s):
+        raise ContextError("context: a string with a character in U+0000-U+001F, U+007F or U+0080-U+009F")
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in s):
+        raise ContextError("context: a string that is not valid Unicode (a lone surrogate)")
+    return str(s)
+
+
+def check_context(value: Any) -> Optional[dict]:
+    """A context under the v4 rules, as a new plain copy (dicts, lists, str, int, bool, None) that
+    shares nothing with `value`; None stays None. Anything else raises ContextError."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ContextError("context: a JSON object or null")
+    keys = [0]
+
+    def walk(v: Any, depth: int) -> Any:
+        if v is None or isinstance(v, bool):
+            return v
+        if isinstance(v, int):
+            if not -CONTEXT_MAX_INT <= v <= CONTEXT_MAX_INT:
+                raise ContextError("context: an integer outside +-(2^53-1)")
+            return int(v)
+        if isinstance(v, str):
+            return _context_string(v)
+        if isinstance(v, (dict, list)):
+            if depth > CONTEXT_MAX_DEPTH:
+                raise ContextError(f"context: nested deeper than {CONTEXT_MAX_DEPTH} levels")
+            if isinstance(v, list):
+                if len(v) > CONTEXT_MAX_ARRAY:
+                    raise ContextError(f"context: an array of more than {CONTEXT_MAX_ARRAY} elements")
+                return [walk(x, depth + 1) for x in v]
+            if len(v) > CONTEXT_MAX_KEYS_PER_OBJECT:
+                raise ContextError(f"context: an object with more than {CONTEXT_MAX_KEYS_PER_OBJECT} keys")
+            keys[0] += len(v)
+            if keys[0] > CONTEXT_MAX_KEYS:
+                raise ContextError(f"context: more than {CONTEXT_MAX_KEYS} keys in all")
+            out = {}
+            for k, x in v.items():
+                if not isinstance(k, str) or not _CONTEXT_KEY.fullmatch(k):
+                    raise ContextError("context: a key outside [a-z0-9_.-]{1,64}")
+                out[str(k)] = walk(x, depth + 1)
+            return out
+        if isinstance(v, float):
+            raise ContextError("context: a number that is not an integer (no floats)")
+        raise ContextError("context: values are objects, arrays, strings, integers, true, false or null")
+
+    copy = walk(value, 1)
+    import rfc8785
+    if len(rfc8785.dumps(copy)) > CONTEXT_MAX_BYTES:
+        raise ContextError(f"context: more than {CONTEXT_MAX_BYTES} bytes in canonical form")
+    return copy
+
+
+def check_nonce(value: Any) -> Optional[str]:
+    """A nonce under the v4 rules (base64url without padding, 22-64 characters), or None."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _NONCE.fullmatch(value):
+        raise ContextError("nonce: 22 to 64 characters of base64url ([A-Za-z0-9_-], no padding)")
+    return str(value)
+
+
+def freeze(value: Any) -> Any:
+    """A read-only deep copy: objects become read-only mappings, arrays tuples."""
+    from types import MappingProxyType
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(freeze(v) for v in value)
+    return value
+
+
+def thaw(value: Any) -> Any:
+    """A plain deep copy (dicts and lists) of a frozen or plain JSON value."""
+    if isinstance(value, Mapping):
+        return {k: thaw(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [thaw(v) for v in value]
+    return value
 
 
 # ---------------------------------------------------------------- strict JSON at the parsing boundary

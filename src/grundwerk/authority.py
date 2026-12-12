@@ -33,7 +33,7 @@ import math
 import re
 import secrets
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
 
@@ -174,6 +174,10 @@ class Decision:
     policy_version: Optional[str] = None           # that domain's policy
     policy_digest: Optional[str] = None
     requester: Optional[Dict] = None               # decide_for: who asked {principal, matched_grants}
+    # v4 (0.1.5): the caller's context and nonce, echoed - never evaluated. The context is held as a
+    # read-only deep snapshot (shares nothing with the caller's objects); to_dict() gives plain copies.
+    context: Optional[Mapping] = None
+    nonce: Optional[str] = None
     at: float = 0.0
     decision_hash: Optional[str] = None
 
@@ -181,12 +185,22 @@ class Decision:
     # keep as evidence and verify with hashing.verify_decision. Not a field: not part of the hash.
     received = None
 
+    def __post_init__(self):
+        self.context = None if self.context is None else hashing.freeze(self.context)
+
+    def __setattr__(self, name, value):
+        if name == "context" and value is not None:
+            value = hashing.freeze(value)
+        object.__setattr__(self, name, value)
+
     @property
     def allowed(self) -> bool:
         return self.outcome == "allowed"
 
     def to_dict(self) -> Dict:
-        return asdict(self)
+        out = asdict(replace(self, context=None))
+        out["context"] = hashing.thaw(self.context)
+        return out
 
 
 class NotAuthorized(PermissionError):
