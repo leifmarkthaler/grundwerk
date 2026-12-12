@@ -50,7 +50,7 @@ def test_ids_survive_a_reconnect(make_store):
     admin_id, admin = a.bootstrap("root")
     b = Authority(RedisStore(redis_client(), store.authority_id), POLICY)     # a new connection
     assert b.whoami(admin)["id"] == admin_id
-    assert b.check(admin, NS_A, {"admin"}).allowed
+    assert b.check(admin, NS_A, {"test.admin"}).allowed
 
 
 def test_a_store_with_foreign_meta_is_refused(client, make_store):
@@ -64,23 +64,23 @@ def test_a_store_with_foreign_meta_is_refused(client, make_store):
 
 def test_credentials_unauthenticated_cases(auth):
     pid, token = user(auth)
-    auth.grant(auth.admin, pid, "runner", NS_A)
-    assert auth.check(token, NS_A, {"runner"}).allowed
+    auth.grant(auth.admin, pid, "test.runner", NS_A)
+    assert auth.check(token, NS_A, {"test.runner"}).allowed
     for bad in ("", "nonsense", token[:-1] + ("A" if token[-1] != "A" else "B"), "gw.crd_0000000000000000.x"):
-        d = auth.check(bad, NS_A, {"runner"})
+        d = auth.check(bad, NS_A, {"test.runner"})
         assert d.outcome == "unauthenticated" and d.principal is None
     auth.set_status(auth.admin, pid, "disabled")
-    assert auth.check(token, NS_A, {"runner"}).reason == "principal not active"
+    assert auth.check(token, NS_A, {"test.runner"}).reason == "principal not active"
 
 
 def test_revocation_is_per_credential_and_rotation_keeps_the_principal(auth):
     pid, old = user(auth)
-    auth.grant(auth.admin, pid, "runner", NS_A)
+    auth.grant(auth.admin, pid, "test.runner", NS_A)
     new_cid, new = auth.issue_credential(auth.admin, pid)
     old_cid = old.split(".")[1]
     auth.revoke_credential(auth.admin, old_cid)
-    assert auth.check(old, NS_A, {"runner"}).reason == "credential revoked"
-    d = auth.check(new, NS_A, {"runner"})
+    assert auth.check(old, NS_A, {"test.runner"}).reason == "credential revoked"
+    d = auth.check(new, NS_A, {"test.runner"})
     assert d.allowed and d.principal["id"] == pid
 
 
@@ -89,20 +89,20 @@ def test_expiry(make_store):
     a = Authority(make_store(), POLICY, clock=lambda: clock[0])
     _, admin = a.bootstrap("root")
     pid = a.create_principal(admin, "service", "svc")
-    a.grant(admin, pid, "runner", NS_A)
+    a.grant(admin, pid, "test.runner", NS_A)
     _, token = a.issue_credential(admin, pid, expires_in=60)
-    assert a.check(token, NS_A, {"runner"}).allowed
+    assert a.check(token, NS_A, {"test.runner"}).allowed
     clock[0] += 60
-    assert a.check(token, NS_A, {"runner"}).reason == "credential expired"
+    assert a.check(token, NS_A, {"test.runner"}).reason == "credential expired"
 
 
 def test_a_credential_limited_to_a_scope_cannot_act_outside_it(auth):
     pid, _ = user(auth)
-    auth.grant(auth.admin, pid, "runner", INSTALLATION)
+    auth.grant(auth.admin, pid, "test.runner", INSTALLATION)
     _, narrow = auth.issue_credential(auth.admin, pid, scope=Scope(namespace="ns-a", kind="pool", id="gpu"))
-    assert auth.check(narrow, Scope(namespace="ns-a", kind="pool", id="gpu"), {"runner"}).allowed
-    assert not auth.check(narrow, NS_A, {"runner"}).allowed
-    assert not auth.check(narrow, NS_B, {"runner"}).allowed
+    assert auth.check(narrow, Scope(namespace="ns-a", kind="pool", id="gpu"), {"test.runner"}).allowed
+    assert not auth.check(narrow, NS_A, {"test.runner"}).allowed
+    assert not auth.check(narrow, NS_B, {"test.runner"}).allowed
 
 
 # ---------------------------------------------------------------- groups and grants
@@ -113,12 +113,12 @@ def test_membership_alone_grants_nothing_and_groups_confer_their_grants(auth):
     g2 = auth.create_group(auth.admin, "runners", "ns-a")
     auth.add_member(auth.admin, g1, pid)
     auth.add_member(auth.admin, g2, pid)                      # several memberships
-    assert not auth.check(token, NS_A, {"viewer", "runner"}).allowed
-    gid = auth.grant(auth.admin, g2, "runner", NS_A)
-    d = auth.check(token, NS_A, {"runner"})
+    assert not auth.check(token, NS_A, {"test.viewer", "test.runner"}).allowed
+    gid = auth.grant(auth.admin, g2, "test.runner", NS_A)
+    d = auth.check(token, NS_A, {"test.runner"})
     assert d.allowed and d.matched_grants == [gid]
     auth.remove_member(auth.admin, g2, pid)
-    assert not auth.check(token, NS_A, {"runner"}).allowed
+    assert not auth.check(token, NS_A, {"test.runner"}).allowed
 
 
 def test_group_names_are_local_to_their_namespace(auth):
@@ -131,12 +131,12 @@ def test_group_names_are_local_to_their_namespace(auth):
 
 def test_grants_follow_scope_containment_only(auth):
     pid, token = user(auth)
-    auth.grant(auth.admin, pid, "runner", Scope(namespace="ns-a"))
-    assert auth.check(token, Scope(namespace="ns-a", kind="pool", id="gpu"), {"runner"}).allowed
-    assert not auth.check(token, Scope(namespace="ns-ab"), {"runner"}).allowed
-    assert not auth.check(token, INSTALLATION, {"runner"}).allowed
-    assert not auth.check(token, Scope(node="ns-a"), {"runner"}).allowed
-    assert not auth.check(token, NS_A, {"viewer"}).allowed     # another role
+    auth.grant(auth.admin, pid, "test.runner", Scope(namespace="ns-a"))
+    assert auth.check(token, Scope(namespace="ns-a", kind="pool", id="gpu"), {"test.runner"}).allowed
+    assert not auth.check(token, Scope(namespace="ns-ab"), {"test.runner"}).allowed
+    assert not auth.check(token, INSTALLATION, {"test.runner"}).allowed
+    assert not auth.check(token, Scope(node="ns-a"), {"test.runner"}).allowed
+    assert not auth.check(token, NS_A, {"test.viewer"}).allowed     # another role
 
 
 # ---------------------------------------------------------------- delegated administration
@@ -144,15 +144,15 @@ def test_grants_follow_scope_containment_only(auth):
 @pytest.fixture
 def ns_admin(auth):
     pid, token = user(auth, "ns admin")
-    auth.grant(auth.admin, pid, "ns-admin", NS_A)
+    auth.grant(auth.admin, pid, "test.ns-admin", NS_A)
     return pid, token
 
 
 def test_a_namespace_admin_stays_within_its_namespace_and_ceiling(auth, ns_admin):
     _, nsa = ns_admin
     bob = auth.create_principal(nsa, "human", "bob", "ns-a")
-    auth.grant(nsa, bob, "runner", NS_A)                       # within the ceiling
-    for role, scope in (("runner", NS_B), ("admin", NS_A), ("ns-admin", NS_A), ("runner", INSTALLATION)):
+    auth.grant(nsa, bob, "test.runner", NS_A)                       # within the ceiling
+    for role, scope in (("test.runner", NS_B), ("test.admin", NS_A), ("test.ns-admin", NS_A), ("test.runner", INSTALLATION)):
         with pytest.raises(NotAuthorized):
             auth.grant(nsa, bob, role, scope)
     with pytest.raises(NotAuthorized):
@@ -164,11 +164,11 @@ def test_a_namespace_admin_stays_within_its_namespace_and_ceiling(auth, ns_admin
 def test_no_escalation_through_membership_credentials_or_reenabling(auth, ns_admin):
     nsa_id, nsa = ns_admin
     privileged = auth.create_group(auth.admin, "powerful", "ns-a")
-    auth.grant(auth.admin, privileged, "admin", NS_A)          # more than ns-admin may grant
+    auth.grant(auth.admin, privileged, "test.admin", NS_A)          # more than ns-admin may grant
     with pytest.raises(NotAuthorized, match="membership would confer"):
         auth.add_member(nsa, privileged, nsa_id)               # adding itself
     local_admin = auth.create_principal(auth.admin, "human", "local admin", "ns-a")
-    auth.grant(auth.admin, local_admin, "admin", NS_A)
+    auth.grant(auth.admin, local_admin, "test.admin", NS_A)
     with pytest.raises(NotAuthorized, match="credential would carry"):
         auth.issue_credential(nsa, local_admin)                 # acting as a stronger principal
     auth.set_status(auth.admin, local_admin, "disabled")
@@ -182,7 +182,7 @@ def test_a_refused_operation_changes_nothing(auth, ns_admin):
     _, nsa = ns_admin
     before = auth.export(auth.admin), len(auth.log(auth.admin))
     with pytest.raises(NotAuthorized) as e:
-        auth.grant(nsa, auth.admin_id, "admin", INSTALLATION)
+        auth.grant(nsa, auth.admin_id, "test.admin", INSTALLATION)
     assert e.value.decision.outcome == "denied"
     assert (auth.export(auth.admin), len(auth.log(auth.admin))) == before
 
@@ -191,22 +191,22 @@ def test_a_refused_operation_changes_nothing(auth, ns_admin):
 
 def test_a_decision_names_the_state_it_used(auth):
     pid, token = user(auth)
-    g = auth.grant(auth.admin, pid, "runner", NS_A)
-    d = auth.check(token, NS_A, {"runner", "admin"})
+    g = auth.grant(auth.admin, pid, "test.runner", NS_A)
+    d = auth.check(token, NS_A, {"test.runner", "test.admin"})
     assert d.principal == {"authority_id": auth.authority_id, "id": pid, "kind": "human"}
-    assert d.matched_grants == [g] and d.matched_roles == ["runner"] and d.policy_version == "test-roles/1"
+    assert d.matched_grants == [g] and d.matched_roles == ["test.runner"] and d.policy_version == "test-roles/1"
     assert set(d.store) == {"authority_id", "store_id", "generation", "revision"}
     assert d.store["revision"] == auth.log(auth.admin)[-1]["revision"]
     assert d.decision_hash.startswith("sha256:")
-    later = auth.check(token, NS_A, {"runner", "admin"})
+    later = auth.check(token, NS_A, {"test.runner", "test.admin"})
     assert later.decision_hash != d.decision_hash or later.at == d.at
 
 
 def test_no_secret_in_decisions_log_or_export(auth):
     pid, token = user(auth)
-    auth.grant(auth.admin, pid, "runner", NS_A)
+    auth.grant(auth.admin, pid, "test.runner", NS_A)
     secret = token.split(".")[2]
-    texts = [json.dumps(auth.check(token, NS_A, {"runner"}).to_dict()), json.dumps(auth.log(auth.admin)),
+    texts = [json.dumps(auth.check(token, NS_A, {"test.runner"}).to_dict()), json.dumps(auth.log(auth.admin)),
              json.dumps(auth.export(auth.admin))]
     assert not any(secret in t or token in t or auth.admin in t for t in texts)
     assert all("verifier" not in c for c in auth.export(auth.admin)["credentials"])
@@ -214,7 +214,7 @@ def test_no_secret_in_decisions_log_or_export(auth):
 
 def test_every_change_is_logged_with_its_revision(auth):
     pid, _ = user(auth)
-    auth.grant(auth.admin, pid, "runner", NS_A)
+    auth.grant(auth.admin, pid, "test.runner", NS_A)
     log = auth.log(auth.admin)
     assert [e["op"] for e in log] == ["bootstrap", "principal.create", "credential.issue", "grant.create"]
     assert [e["revision"] for e in log] == [1, 2, 3, 4]
@@ -227,7 +227,7 @@ def test_an_unavailable_store_never_allows(auth, monkeypatch):
     def broken(*a, **k):
         raise Unavailable("down")
     monkeypatch.setattr(auth.store, "run", broken)
-    d = auth.check(auth.admin, INSTALLATION, {"admin"})
+    d = auth.check(auth.admin, INSTALLATION, {"test.admin"})
     assert d.outcome == "unavailable" and not d.allowed
 
 
@@ -244,8 +244,8 @@ def test_two_authorities_never_mix(make_store):
     _, tb = b.bootstrap("root")
     ga, gb = a.create_group(ta, "researchers", "ns-a"), b.create_group(tb, "researchers", "ns-a")
     assert a.authority_id != b.authority_id and ga != gb
-    assert b.check(ta, NS_A, {"admin"}).outcome == "unauthenticated"   # A's token means nothing to B
-    assert a.check(ta, NS_A, {"admin"}).principal["authority_id"] == a.authority_id
+    assert b.check(ta, NS_A, {"test.admin"}).outcome == "unauthenticated"   # A's token means nothing to B
+    assert a.check(ta, NS_A, {"test.admin"}).principal["authority_id"] == a.authority_id
 
 
 def restore_copy(src, dst, aid):
@@ -262,11 +262,11 @@ def test_a_restored_backup_gets_a_new_generation(make_store, client):
     other = redis_client(db=14)
     try:
         restore_copy(client, other, aid)                                 # the backup, restored elsewhere
-        before = a.check(admin, NS_A, {"admin"}).store
+        before = a.check(admin, NS_A, {"test.admin"}).store
         restored = Authority(RedisStore(other, aid), POLICY)
-        assert restored.check(admin, NS_A, {"admin"}).store == before    # indistinguishable - hence:
+        assert restored.check(admin, NS_A, {"test.admin"}).store == before    # indistinguishable - hence:
         gen = restored.new_generation(admin)
-        after = restored.check(admin, NS_A, {"admin"}).store
+        after = restored.check(admin, NS_A, {"test.admin"}).store
         assert after["generation"] == gen != before["generation"] and after["authority_id"] == aid
     finally:
         drop(other, aid)
@@ -280,7 +280,7 @@ def test_concurrent_changes_give_decisions_consistent_with_one_revision(make_sto
     pid = a.create_principal(admin, "human", "alice")
     _, token = a.issue_credential(admin, pid)
     group = a.create_group(admin, "runners", "ns-a")
-    a.grant(admin, group, "runner", NS_A)
+    a.grant(admin, group, "test.runner", NS_A)
     decisions, errors, stop = [], [], threading.Event()
 
     def writer():
@@ -297,7 +297,7 @@ def test_concurrent_changes_give_decisions_consistent_with_one_revision(make_sto
 
     def reader():
         while not stop.is_set():
-            decisions.append(a.check(token, NS_A, {"runner"}))
+            decisions.append(a.check(token, NS_A, {"test.runner"}))
 
     threads = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(3)]
     [t.start() for t in threads]

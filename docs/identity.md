@@ -10,15 +10,16 @@ import redis
 from grundwerk import Authority, Policy, RedisStore, Scope, ids
 
 store = RedisStore(redis.Redis.from_url("redis://grundwerk-redis:6379/0"), ids.new_id("authority"))
-policy = Policy(administers={"admin": {"admin", "runner"}}, bootstrap_role="admin", version="app-roles/1")
-auth = Authority(store, policy)
-admin_id, admin = auth.bootstrap("Leif")                     # once; the token is shown only here
+policy = Policy(domain="app", administers={"app.admin": {"app.admin", "app.runner"}},
+                bootstrap_role="app.admin", version="app-roles/1")
+auth = Authority(store, policy)                              # the application policy is registered at bootstrap
+admin_id, admin = auth.bootstrap("Leif")                     # grundwerk.admin + app.admin; token shown once
 
 alice = auth.create_principal(admin, "human", "Alice", namespace="research")
 _, alice_token = auth.issue_credential(admin, alice)
-auth.grant(admin, alice, "runner", Scope(namespace="research"))
+auth.grant(admin, alice, "app.runner", Scope(namespace="research"))
 
-d = auth.check(alice_token, Scope(namespace="research", kind="pool", id="gpu"), {"runner"})
+d = auth.check(alice_token, Scope(namespace="research", kind="pool", id="gpu"), {"app.runner"})
 d.allowed, d.principal, d.matched_grants, d.store, d.decision_hash
 ```
 
@@ -32,9 +33,32 @@ d.allowed, d.principal, d.matched_grants, d.store, d.decision_hash
 | Grant | a role (an opaque name - the application defines what it permits) on a scope, to a principal or a group |
 | Scope | the installation; a namespace; a resource in a namespace (`kind`, `id`); a node; a resource on a node. Containment is structural: `ns-a` does not contain `ns-ab`, namespaces and nodes never contain each other |
 
+## Domains: Grundwerk's roles and the applications'
+
+Every role belongs to a domain - its prefix: `grundwerk.admin`, `gleitzeit.runner`. Grundwerk's own
+policy is code: `grundwerk.admin` administers the infrastructure roles, among them one decider role per
+registered application (`grundwerk.decide.<domain>`). Each application registers its own policy for
+its domain - at bootstrap, or later with `register_domain`, which in the same transaction makes the
+named principal that domain's first administrator (with a new credential carrying that domain's roles
+- no existing credential gains a new domain's roles). Registered policies are bound by digest;
+changing one is a migration. Without an application policy, an authority is infrastructure-only.
+
+- An administering role grants only its own domain's roles: a Gleitzeit administrator is not a
+  Grundwerk administrator, and the reverse. Principals, groups and credentials belong to no domain -
+  any domain's administrator manages them in its scope - but changing another principal, revoking its
+  credentials or removing it from a group requires being able to grant **every** grant it holds
+  (directly or through groups): an application's administrator cannot disable, rename or strip an
+  infrastructure administrator.
+- The last usable infrastructure administrator cannot be removed by accident - disabling it, revoking
+  its last credential, its grant or its group membership is refused; revoking one's own last credential
+  needs `even_if_last=True`. If none is left anyway: `grundwerk local-admin PRINCIPAL --handover FILE`,
+  authenticated by access to the store.
+- Export, log, new generation, migration and domain registration are infrastructure operations
+  (`grundwerk.admin`).
+
 ## Decisions
 
-`check(credential, scope, any_of_roles)` is **allowed** only if a grant of the principal or one of
+`check(credential, scope, any_of_roles)` - the roles of one domain - is **allowed** only if a grant of the principal or one of
 its groups has one of the roles and a scope containing the requested one, and the credential's
 permitted scope contains it too. Otherwise **denied**; **unauthenticated** for an unknown, wrong,
 expired or revoked credential or a disabled principal; **unavailable** when the store fails - never
@@ -46,8 +70,12 @@ grant counts through that credential only within it - for checks and administrat
 namespace administrator who issued Bob's credential cannot use it with privileges an installation
 administrator gives Bob later; Bob gets a new credential for those.
 
+An application's service asks with `decide_for(requester, credential, scope, roles)`: in one
+transaction the requester must hold `grundwerk.decide.<domain>` for the roles' domain on a containing
+scope - a requester without it is refused and learns nothing that depends on the subject's credential.
+
 A decision is evidence: the principal `(authority_id, id, kind)`, the matched grants and roles, the
-application's policy version and digest, and the state it used - `(authority_id, store_id, generation,
+domain and its policy's version and digest, the requester (for `decide_for`), and the state it used - `(authority_id, store_id, generation,
 revision)` - with a hash over all of it. Credential, principal, memberships and grants are read in
 one consistent transaction: a decision never mixes two states (tested under concurrent changes,
 and shown to fail when the consistency check is removed).

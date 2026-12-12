@@ -9,9 +9,9 @@ from grundwerk import Authority, Policy, RedisStore, ids
 
 REDIS_URL = os.environ.get("GRUNDWERK_TEST_REDIS", "redis://127.0.0.1:6396/15")
 
-POLICY = Policy(administers={"admin": {"admin", "ns-admin", "runner", "viewer"},
-                             "ns-admin": {"runner", "viewer"}},
-                bootstrap_role="admin", version="test-roles/1")
+POLICY = Policy(domain="test", administers={"test.admin": {"test.admin", "test.ns-admin", "test.runner", "test.viewer"},
+                             "test.ns-admin": {"test.runner", "test.viewer"}},
+                bootstrap_role="test.admin", version="test-roles/1")
 
 
 def redis_client(db=None):

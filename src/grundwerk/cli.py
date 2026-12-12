@@ -18,8 +18,10 @@ Where the authority lives - one of:
     grundwerk migrate --backup FILE.tar.gz             to the current schema
     grundwerk doctor                                   reads only; exit 0 ok, 1 warnings, 2 errors
 
-The policy is bound to the store at bootstrap (`--policy`, else a generic one: `admin`
-administers everything, `ns-admin` grants `runner`/`viewer`); later commands use the store's.
+Policies: Grundwerk's own (`grundwerk.admin`, `grundwerk.decide.<domain>`) always; an application's
+(`--policy app.json` at bootstrap: {"domain", "administers", "bootstrap_role", "version"}, every
+role prefixed with the domain) registered with it - without one, an infrastructure-only authority.
+Later commands use the store's registered policies.
 Tokens come from GRUNDWERK_TOKEN, never from arguments (they would land in shell history).
 `recover` asks for no token: it is authenticated by access to the store itself (the data
 directory, or the Redis credentials) - a restored store may hold tokens revoked since the backup."""
@@ -37,10 +39,6 @@ from .migrations import SchemaError
 from .scope import Scope
 from .store import RedisStore, Unavailable
 from . import ids
-
-GENERIC = Policy(administers={"admin": {"admin", "ns-admin", "runner", "viewer"}, "ns-admin": {"runner", "viewer"}},
-                 bootstrap_role="admin", version="grundwerk-generic/1")
-
 
 def _client(url: str):
     import redis
@@ -70,8 +68,8 @@ def _store(a):
 
 
 def _authority(store, policy=None, for_migration=False) -> Authority:
-    raw = store.run(lambda t: t.meta()).get("policy")
-    return Authority(store, Policy.from_dict(raw) if raw else (policy or GENERIC), for_migration=for_migration)
+    """The registered policies come from the store; `policy` (bootstrap) is registered with it."""
+    return Authority(store, *([policy] if policy else []), for_migration=for_migration)
 
 
 def _token() -> str:
@@ -116,6 +114,9 @@ def main(argv=None) -> int:
     rc.add_argument("--acknowledge-grants-as-of-backup", action="store_true")
     rc.add_argument("--keep-credentials", action="store_true", help="explicit, logged exception: no rotation")
     rc.add_argument("--reissue", action="append", help="principal ids (default: the bootstrap administrator)")
+    la = sub.add_parser("local-admin", help="no usable infrastructure administrator left: issue one locally")
+    la.add_argument("principal")
+    la.add_argument("--handover", required=True)
     m = sub.add_parser("migrate")
     m.add_argument("--backup", required=True, help="a new archive: taken and verified before the migration")
     sub.add_parser("doctor")
@@ -180,6 +181,8 @@ def _with_store(a, store, data_dir) -> int:
                               keep_credentials=a.keep_credentials, reissue=a.reissue))
         print(f"the replacement credentials are in {a.handover} (0600) - hand them over, then delete it",
               file=sys.stderr)
+    elif a.cmd == "local-admin":
+        _out(recovery.local_admin(store, a.principal, a.handover))
     elif a.cmd == "migrate":
         _out(_authority(store, for_migration=True).migrate(_token(), a.backup))
     elif a.cmd == "doctor":

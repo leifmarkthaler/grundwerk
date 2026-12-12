@@ -43,17 +43,30 @@ KINDS = ("human", "service", "worker")
 TOKEN_PREFIX = "gw"
 
 
+INFRA = "grundwerk"                      # the reserved domain of Grundwerk's own roles
+INFRA_VERSION = "grundwerk-infra/1"
+INFRA_ADMIN = "grundwerk.admin"
+
+
+def domain_of(role: str) -> str:
+    return role.split(".", 1)[0] if "." in role else ""
+
+
 @dataclass(frozen=True)
 class Policy:
-    """Which roles administer, and which roles each of them may grant. Supplied by the
-    application (Gleitzeit's role table); role names are opaque to Grundwerk.
+    """One domain's roles: which administer, and which roles each may grant. An application
+    supplies its own (Gleitzeit's role table); every role carries the domain as its prefix.
 
-        Policy(administers={"admin": {"admin", "runner", "viewer"}, "ns-admin": {"runner", "viewer"}},
-               bootstrap_role="admin", version="gleitzeit-roles/1")
+        Policy(domain="gleitzeit",
+               administers={"gleitzeit.admin": {"gleitzeit.admin", "gleitzeit.runner"},
+                            "gleitzeit.ns-admin": {"gleitzeit.runner"}},
+               bootstrap_role="gleitzeit.admin", version="gleitzeit-roles/1")
 
-    Immutable (read-only mapping of frozensets) and bound to its store at bootstrap by its
-    digest: an authority refuses to open a store under a different policy - changing what
-    roles may grant is a deliberate migration, never a silent widening."""
+    Immutable, and bound to the store by its digest when the domain is registered: an authority
+    refuses to open a store whose registered policy differs - changing what roles may grant is a
+    deliberate migration, never a silent widening. The domain `grundwerk` is Grundwerk's own
+    (infra_policy), never an application's."""
+    domain: str
     administers: Mapping[str, FrozenSet[str]]
     bootstrap_role: str
     version: str
@@ -61,24 +74,39 @@ class Policy:
     def __post_init__(self):
         frozen = MappingProxyType({str(r): frozenset(map(str, g)) for r, g in dict(self.administers).items()})
         object.__setattr__(self, "administers", frozen)
+        if not self.domain or "." in self.domain or not self.domain.replace("-", "").isalnum() \
+                or self.domain != self.domain.lower():
+            raise ValueError(f"domain {self.domain!r}: lowercase letters, digits and '-'")
+        foreign = sorted(r for r in self.roles if domain_of(r) != self.domain or r == self.domain + ".")
+        if foreign:
+            raise ValueError(f"roles outside the domain {self.domain!r}: {foreign} - every role is '{self.domain}.<name>'")
         if self.bootstrap_role not in self.administers:
             raise ValueError("bootstrap_role must be an administering role")
 
     def to_dict(self) -> Dict:
-        return {"administers": {r: sorted(g) for r, g in sorted(self.administers.items())},
+        return {"domain": self.domain, "administers": {r: sorted(g) for r, g in sorted(self.administers.items())},
                 "bootstrap_role": self.bootstrap_role, "version": self.version}
 
     @classmethod
     def from_dict(cls, d: Dict) -> "Policy":
-        return cls(administers=d["administers"], bootstrap_role=d["bootstrap_role"], version=d["version"])
+        return cls(domain=d["domain"], administers=d["administers"], bootstrap_role=d["bootstrap_role"],
+                   version=d["version"])
 
     @property
     def digest(self) -> str:
-        return hashing.digest("grundwerk:policy:v1", self.to_dict())
+        return hashing.digest("grundwerk:policy:v2", self.to_dict())
 
     @property
     def roles(self) -> FrozenSet[str]:
         return frozenset(self.administers) | frozenset(r for g in self.administers.values() for r in g)
+
+
+def infra_policy(domains: Iterable[str] = ()) -> Policy:
+    """Grundwerk's own policy - code, not configuration: `grundwerk.admin` administers the
+    infrastructure roles, including one decider role per registered application domain."""
+    deciders = {f"{INFRA}.decide.{d}" for d in domains}
+    return Policy(domain=INFRA, administers={INFRA_ADMIN: {INFRA_ADMIN} | deciders},
+                  bootstrap_role=INFRA_ADMIN, version=INFRA_VERSION)
 
 
 @dataclass
@@ -91,8 +119,10 @@ class Decision:
     matched_grants: List[str] = field(default_factory=list)
     matched_roles: List[str] = field(default_factory=list)
     store: Optional[Dict] = None                   # {authority_id, store_id, generation, revision}
-    policy_version: Optional[str] = None
+    domain: Optional[str] = None                   # the domain of the roles asked
+    policy_version: Optional[str] = None           # that domain's policy
     policy_digest: Optional[str] = None
+    requester: Optional[Dict] = None               # decide_for: who asked {principal, matched_grants}
     at: float = 0.0
     decision_hash: Optional[str] = None
 
@@ -124,24 +154,43 @@ def _parse(token: str) -> Optional[Tuple[str, str]]:
 
 
 class Authority:
-    def __init__(self, store: Store, policy: Policy, clock: Callable[[], float] = time.time,
+    def __init__(self, store: Store, *policies: Policy, clock: Callable[[], float] = time.time,
                  for_migration: bool = False):
+        """`policies`: the application policies this caller expects - each must equal the one
+        registered for its domain (refused otherwise); not yet registered ones are registered by
+        bootstrap. The registered policies themselves are read from the store."""
         if not getattr(store, "authority_id", None):
             raise ValueError("the store must be initialized with its authority id")
-        self.store, self.policy, self.clock = store, policy, clock
+        self.store, self.clock = store, clock
+        self.expected = {pol.domain: pol for pol in policies}
+        if INFRA in self.expected:
+            raise ValueError("the domain 'grundwerk' is Grundwerk's own - an application policy cannot use it")
         self.authority_id = store.authority_id
         from . import migrations
-        schema = store.run(lambda txn: txn.meta().get("schema"))
+        meta = store.run(lambda txn: txn.meta())
+        schema = meta.get("schema")
         if schema is not None and schema > migrations.CURRENT:
             raise migrations.SchemaError(f"the store has schema {schema}, this Grundwerk reads {migrations.CURRENT} "
                                          f"- upgrade Grundwerk")
         if schema is not None and schema < migrations.CURRENT and not for_migration:
             raise migrations.SchemaError(f"the store has schema {schema}, this Grundwerk needs {migrations.CURRENT} "
                                          f"- run `grundwerk migrate` (after a backup)")
-        bound = store.run(lambda txn: txn.meta().get("policy_digest"))
-        if bound is not None and bound != policy.digest:
-            raise ValueError(f"this store was bootstrapped under another policy ({bound}); changing the policy "
-                             f"is a migration, not a new Authority(...)")
+        registered = meta.get("policies") or {}
+        for domain, pol in self.expected.items():
+            if domain in registered and Policy.from_dict(registered[domain]).digest != pol.digest:
+                raise ValueError(f"the store's policy for {domain!r} is another one "
+                                 f"({Policy.from_dict(registered[domain]).version}); changing a policy is a migration")
+
+    # ------------------------------------------------------------ the policies, read in the transaction
+
+    def _policies(self, txn: Txn) -> Dict[str, Policy]:
+        apps = {d: Policy.from_dict(v) for d, v in (txn.meta().get("policies") or {}).items()}
+        return {**apps, INFRA: infra_policy(apps)}
+
+    def _grantable(self, txn: Txn, role: str) -> Optional[FrozenSet[str]]:
+        """The roles `role` may grant - from its own domain's policy (None: it administers nothing)."""
+        pol = self._policies(txn).get(domain_of(role))
+        return pol.administers.get(role) if pol else None
 
     # ------------------------------------------------------------ reading state in a transaction
 
@@ -178,22 +227,26 @@ class Authority:
                     out.append(g)
         return out
 
-    def _decide(self, txn: Txn, token: str, scope: Scope, roles: Set[str]) -> Decision:
-        d = Decision(outcome="denied", reason="", scope=scope.to_dict(), roles_asked=sorted(roles),
-                     store=self._store_identity(txn), policy_version=self.policy.version,
-                     policy_digest=self.policy.digest, at=self.clock())
-        if txn.meta().get("recovery_required"):
-            d.outcome, d.reason = "unavailable", "recovery pending - restored from a backup"
-            return self._seal(d)
-        cred, p, why = self._authenticate(txn, token)
-        if not p:
-            d.outcome, d.reason = "unauthenticated", why
-            return self._seal(d)
+    def _base_decision(self, txn: Txn, scope: Scope, roles: Set[str]) -> Decision:
+        domains = {domain_of(r) for r in roles}
+        if len(domains) != 1:
+            raise ValueError(f"the roles asked must be of one domain, got {sorted(domains)}")
+        domain = domains.pop()
+        pol = self._policies(txn).get(domain)
+        return Decision(outcome="denied", reason="", scope=scope.to_dict(), roles_asked=sorted(roles),
+                        store=self._store_identity(txn), domain=domain,
+                        policy_version=pol.version if pol else None, policy_digest=pol.digest if pol else None,
+                        at=self.clock())
+
+    def _judge(self, txn: Txn, d: Decision, cred: Dict, p: Dict, scope: Scope, roles: Set[str]) -> Decision:
         d.principal = {"authority_id": self.authority_id, "id": p["id"], "kind": p["kind"]}
+        if d.policy_version is None:
+            d.reason = f"no policy registered for the domain {d.domain!r}"
+            return d
         permitted = Scope.from_dict(cred.get("scope"))
         if not permitted.contains(scope):
             d.reason = f"the credential is limited to {permitted}"
-            return self._seal(d)
+            return d
         matched = [g for g in self._usable(txn, cred, p)
                    if g["role"] in roles and g["usable_scope"].contains(scope)]
         if matched:
@@ -202,25 +255,67 @@ class Authority:
             d.matched_roles = sorted({g["role"] for g in matched})
         else:
             d.reason = "no matching grant"
-        return self._seal(d)
+        return d
+
+    def _decide(self, txn: Txn, token: str, scope: Scope, roles: Set[str]) -> Decision:
+        d = self._base_decision(txn, scope, roles)
+        if txn.meta().get("recovery_required"):
+            d.outcome, d.reason = "unavailable", "recovery pending - restored from a backup"
+            return self._seal(d)
+        cred, p, why = self._authenticate(txn, token)
+        if not p:
+            d.outcome, d.reason = "unauthenticated", why
+            return self._seal(d)
+        return self._seal(self._judge(txn, d, cred, p, scope, roles))
 
     def _seal(self, d: Decision) -> Decision:
         body = d.to_dict()
         body.pop("decision_hash", None)
-        d.decision_hash = hashing.digest("grundwerk:decision:v1", body)
+        d.decision_hash = hashing.digest("grundwerk:decision:v2", body)
         return d
 
     # ------------------------------------------------------------ the check
 
     def check(self, credential: str, scope: Scope, any_of_roles: Iterable[str]) -> Decision:
-        """May the holder of `credential` act with one of `any_of_roles` on `scope`?"""
+        """May the holder of `credential` act with one of `any_of_roles` (one domain) on `scope`?
+        For trusted local callers; an application service asks through decide_for."""
         roles = set(any_of_roles)
         try:
             return self.store.run(lambda txn: self._decide(txn, credential, scope, roles))
         except (Unavailable, Conflict) as e:
             return self._seal(Decision(outcome="unavailable", reason=str(e), scope=scope.to_dict(),
-                                       roles_asked=sorted(roles), policy_version=self.policy.version,
-                                       at=self.clock()))
+                                       roles_asked=sorted(roles), at=self.clock()))
+
+    def decide_for(self, requester: str, credential: str, scope: Scope, any_of_roles: Iterable[str]) -> Decision:
+        """A decision asked by an application service (`requester`'s own credential) about someone
+        else's `credential` - what /v1/decisions answers. In one transaction: the requester must
+        hold `grundwerk.decide.<domain>` on a scope containing `scope` for the one domain of the
+        roles asked; only then is the subject judged. A requester without it gets NotAuthorized
+        and learns nothing that depends on the subject's credential."""
+        roles = set(any_of_roles)
+
+        def tx(txn):
+            self._held(txn)
+            d = self._base_decision(txn, scope, roles)
+            rcred, rp, why = self._authenticate(txn, requester)
+            if not rp:
+                raise NotAuthorized(self._seal(Decision("unauthenticated", why, scope.to_dict(), sorted(roles),
+                                                        store=self._store_identity(txn), at=self.clock())))
+            decider = f"{INFRA}.decide.{d.domain}"
+            asked = [g for g in self._usable(txn, rcred, rp) if g["role"] == decider and g["usable_scope"].contains(scope)]
+            if not asked:
+                raise NotAuthorized(self._seal(Decision(
+                    "denied", f"the requester may not ask decisions for {d.domain!r} on {scope}", scope.to_dict(),
+                    sorted(roles), principal={"authority_id": self.authority_id, "id": rp["id"], "kind": rp["kind"]},
+                    store=self._store_identity(txn), at=self.clock())))
+            d.requester = {"principal": {"authority_id": self.authority_id, "id": rp["id"], "kind": rp["kind"]},
+                           "matched_grants": sorted(g["id"] for g in asked)}
+            cred, p, why = self._authenticate(txn, credential)
+            if not p:
+                d.outcome, d.reason = "unauthenticated", why
+                return self._seal(d)
+            return self._seal(self._judge(txn, d, cred, p, scope, roles))
+        return self.store.run(tx)
 
     def whoami(self, credential: str) -> Optional[Dict]:
         """The active principal behind a credential (public record), or None."""
@@ -235,7 +330,8 @@ class Authority:
         """The principal's grants as usable through this credential: within the credential's
         permitted scope and its delegation ceiling - fixed when it was issued (the issuer's
         administering scopes and grantable roles), so a credential never carries privileges
-        its issuer could not have given, even ones granted to the principal later."""
+        its issuer could not have given, even ones granted to the principal later - or roles of
+        a domain registered after it was issued."""
         permitted = Scope.from_dict(cred.get("scope"))
         ceiling = [(Scope.from_dict(c["scope"]), set(c["roles"])) for c in cred["ceiling"]]
         out = []
@@ -247,9 +343,15 @@ class Authority:
                     out.append({**g, "usable_scope": inside})
         return out
 
-    def _admin_scopes(self, txn: Txn, cred: Dict, p: Dict) -> List[Tuple[Scope, Set[str]]]:
-        return [(g["usable_scope"], set(self.policy.administers[g["role"]]))
-                for g in self._usable(txn, cred, p) if g["role"] in self.policy.administers]
+    def _admin_scopes(self, txn: Txn, cred: Dict, p: Dict) -> List[Tuple[Scope, Set[str], str]]:
+        """(scope, grantable roles, administering role) - each grantable set from the role's own
+        domain: an application's administrator grants that application's roles, never another's."""
+        out = []
+        for g in self._usable(txn, cred, p):
+            grantable = self._grantable(txn, g["role"])
+            if grantable is not None:
+                out.append((g["usable_scope"], set(grantable), g["role"]))
+        return out
 
     @staticmethod
     def _held(txn: Txn) -> None:
@@ -257,79 +359,157 @@ class Authority:
         if txn.meta().get("recovery_required"):
             raise RecoveryPending("restored from a backup - recover it first (grundwerk recover)")
 
+    def _refuser(self, txn, p):
+        def refuse(reason: str):
+            raise NotAuthorized(self._seal(Decision(
+                "denied", reason, {}, [], principal={"authority_id": self.authority_id, "id": p["id"],
+                                                      "kind": p["kind"]},
+                store=self._store_identity(txn), at=self.clock())))
+        return refuse
+
     def _reader(self, actor_token: str, fn: Callable):
-        """A read that needs an authenticated actor: fn(txn, actor, can_administer, refuse) in one
-        read transaction. Library methods are not network endpoints - but they are written as if
-        they were: nothing reads identity state without saying who reads it."""
+        """A read that needs an authenticated actor: fn(txn, actor, can, refuse) in one read
+        transaction (`can`: see _admin). Library methods are not network endpoints - but they are
+        written as if they were: nothing reads identity state without saying who reads it."""
         def tx(txn):
             self._held(txn)
             cred, p, why = self._authenticate(txn, actor_token)
             if not p:
                 raise NotAuthorized(self._seal(Decision("unauthenticated", why, {}, [], at=self.clock(),
                                                         store=self._store_identity(txn))))
-            admin = self._admin_scopes(txn, cred, p)
-
-            def can_administer(scope: Scope) -> bool:
-                return any(s.contains(scope) for s, _ in admin)
-
-            def refuse(reason: str):
-                raise NotAuthorized(self._seal(Decision(
-                    "denied", reason, {}, [], principal={"authority_id": self.authority_id, "id": p["id"],
-                                                          "kind": p["kind"]},
-                    store=self._store_identity(txn), policy_version=self.policy.version,
-                    policy_digest=self.policy.digest, at=self.clock())))
-            return fn(txn, p, can_administer, refuse)
+            return fn(txn, p, self._capabilities(txn, cred, p), self._refuser(txn, p))
         return self.store.run(tx)
 
-    def _admin(self, actor_token: str, op: str, fn: Callable, target_for_log: str = "", migration: bool = False):
-        """Run an administrative operation: authenticate the actor and apply fn(txn, actor,
-        can_administer, can_grant) in one write transaction with a log entry."""
+    def _capabilities(self, txn, cred, p):
+        admin = self._admin_scopes(txn, cred, p)
+
+        class Can:
+            @staticmethod
+            def administer(scope: Scope) -> bool:                 # any domain's administering role
+                return any(s.contains(scope) for s, _, _ in admin)
+
+            @staticmethod
+            def administer_infra(scope: Scope) -> bool:           # grundwerk.admin
+                return any(s.contains(scope) and r == INFRA_ADMIN for s, _, r in admin)
+
+            @staticmethod
+            def grant(role: str, scope: Scope) -> bool:           # role's own domain decides
+                return any(s.contains(scope) and role in grantable for s, grantable, _ in admin)
+
+            ceiling = [(s, grantable) for s, grantable, _ in admin]
+        return Can
+
+    def _covers(self, txn, can, principal_id: str) -> Optional[str]:
+        """Cross-domain protection: the actor must be able to grant every grant the principal holds
+        (directly and through its groups) - else the reason. Changing a principal or taking away its
+        credentials or memberships must not reach into another domain's authority."""
+        for g in self._grants_of(txn, principal_id):
+            if not can.grant(g["role"], Scope.from_dict(g["scope"])):
+                return f"the principal holds {g['role']} on {Scope.from_dict(g['scope'])}, which the actor cannot grant"
+        return None
+
+    def _usable_infra_admins(self, txn) -> int:
+        """Active principals that can act as grundwerk.admin on the installation through at least one
+        valid credential."""
+        n = 0
+        for pid, p in txn.all("principals").items():
+            if p["status"] != "active":
+                continue
+            for cid in txn.members(f"credentials_of:{pid}"):
+                c = txn.get("credentials", cid)
+                if not c or c.get("revoked_at") is not None or \
+                        (c.get("expires_at") is not None and self.clock() >= c["expires_at"]):
+                    continue
+                if any(g["role"] == INFRA_ADMIN and g["usable_scope"] == INSTALLATION for g in self._usable(txn, c, p)):
+                    n += 1
+                    break
+        return n
+
+    def _admin(self, actor_token: str, op: str, fn: Callable, target_for_log: str = "", migration: bool = False,
+               guard_last_admin: bool = False):
+        """Run an administrative operation: authenticate the actor and apply fn(txn, actor, can,
+        refuse) in one write transaction with a log entry - the check and the change together.
+        `guard_last_admin`: refuse if the change would leave no usable infrastructure administrator."""
         def tx(txn):
             self._held(txn)
             cred, p, why = self._authenticate(txn, actor_token)
             if not p:
                 raise NotAuthorized(self._seal(Decision("unauthenticated", why, {}, [], at=self.clock(),
                                                         store=self._store_identity(txn))))
-            admin = self._admin_scopes(txn, cred, p)
-
-            def can_administer(scope: Scope) -> bool:
-                return any(s.contains(scope) for s, _ in admin)
-
-            def can_grant(role: str, scope: Scope) -> bool:
-                return any(s.contains(scope) and role in grantable for s, grantable in admin)
-
-            def refuse(reason: str):
-                raise NotAuthorized(self._seal(Decision(
-                    "denied", reason, {}, [], principal={"authority_id": self.authority_id, "id": p["id"],
-                                                          "kind": p["kind"]},
-                    store=self._store_identity(txn), policy_version=self.policy.version,
-                    policy_digest=self.policy.digest, at=self.clock())))
-
-            txn.actor_admin = admin
-            result, details = fn(txn, p, can_administer, can_grant, refuse)
+            can = self._capabilities(txn, cred, p)
+            refuse = self._refuser(txn, p)
+            before = self._usable_infra_admins(txn) if guard_last_admin else 0
+            result, details = fn(txn, p, can, refuse)
+            if guard_last_admin and before > 0 and self._usable_infra_admins(txn) == 0 \
+                    and not details.pop("explicit_last", False):
+                refuse("this would leave no usable infrastructure administrator (grundwerk.admin) - keep one, "
+                       "or recover locally (grundwerk local-admin)")
+            details.pop("explicit_last", None)
             txn.log({"at": self.clock(), "actor": p["id"], "op": op, "target": details.pop("target", target_for_log),
-                     "details": details, "policy_version": self.policy.version, "policy_digest": self.policy.digest})
+                     "details": details})
             return result
         return self.store.run(tx, write=True, migration=migration)
 
     def bootstrap(self, label: str, kind: str = "human") -> Tuple[str, str]:
-        """The first principal, with the policy's bootstrap role on the installation - only on
-        an empty authority. Returns (principal id, token); the token is shown only here."""
+        """The first principal on an empty authority: `grundwerk.admin` on the installation and, for
+        every application policy given to the Authority (registered now), its bootstrap role - one
+        grant each. Without application policies: an infrastructure-only authority. Returns
+        (principal id, token); the token is shown only here."""
         def tx(txn):
             if txn.all("principals"):
                 raise ValueError("already bootstrapped")
-            txn.set_meta("policy", self.policy.to_dict())
-            txn.set_meta("policy_digest", self.policy.digest)
+            registered = dict(txn.meta().get("policies") or {})
+            for domain, pol in self.expected.items():
+                registered.setdefault(domain, pol.to_dict())
+            txn.set_meta("policies", registered)
+            pols = self._policies(txn)
             pid = self._new_principal(txn, kind, label, None, "bootstrap")
             txn.set_meta("bootstrap_admin", pid)            # recovery reissues this principal's credential
-            self._new_grant(txn, pid, self.policy.bootstrap_role, INSTALLATION, "bootstrap")
-            cid, token = self._new_credential(txn, pid, None, None, "bootstrap",
-                                              ceiling=[(INSTALLATION, set(self.policy.roles))])
+            roles = [INFRA_ADMIN] + [pol.bootstrap_role for d, pol in sorted(pols.items()) if d != INFRA]
+            for role in roles:
+                self._new_grant(txn, pid, role, INSTALLATION, "bootstrap")
+            every = set().union(*(pol.roles for pol in pols.values()))
+            cid, token = self._new_credential(txn, pid, None, None, "bootstrap", ceiling=[(INSTALLATION, every)])
             txn.log({"at": self.clock(), "actor": None, "op": "bootstrap", "target": pid,
-                     "details": {"role": self.policy.bootstrap_role, "credential": cid},
-                     "policy_version": self.policy.version, "policy_digest": self.policy.digest})
+                     "details": {"roles": roles, "credential": cid,
+                                 "policies": {d: pol.digest for d, pol in pols.items()}}})
             return pid, token
         return self.store.run(tx, write=True)
+
+    def register_domain(self, actor: str, policy: Policy, first_admin: str,
+                        decider: Optional[str] = None) -> Tuple[str, str]:
+        """Register another application's policy - `grundwerk.admin` on the installation only. In
+        the same transaction, the one narrow cross-domain exception: `first_admin` gets the
+        policy's bootstrap role and a new credential whose ceiling is that domain's roles (no
+        existing credential carries a new domain's roles - ceilings are fixed at issue). Optionally
+        `decider` (the application's service principal) gets `grundwerk.decide.<domain>`.
+        Returns the first administrator's (credential id, token)."""
+        if policy.domain == INFRA:
+            raise ValueError("the domain 'grundwerk' is Grundwerk's own")
+
+        def op(txn, p, can, refuse):
+            if not can.administer_infra(INSTALLATION):
+                refuse("registering a domain is for infrastructure administrators (grundwerk.admin)")
+            registered = dict(txn.meta().get("policies") or {})
+            if policy.domain in registered:
+                raise ValueError(f"the domain {policy.domain!r} is registered - changing its policy is a migration")
+            q = txn.get("principals", first_admin)
+            if not q or q["status"] != "active":
+                refuse("the first administrator must be an active principal")
+            registered[policy.domain] = policy.to_dict()
+            txn.set_meta("policies", registered)
+            gid = self._new_grant(txn, first_admin, policy.bootstrap_role, INSTALLATION, p["id"])
+            cid, token = self._new_credential(txn, first_admin, None, None, p["id"],
+                                              ceiling=[(INSTALLATION, set(policy.roles))])
+            details = {"target": policy.domain, "policy": policy.digest, "version": policy.version,
+                       "first_admin": first_admin, "grant": gid, "credential": cid}
+            if decider:
+                if not txn.get("principals", decider):
+                    refuse("no such decider principal")
+                details["decider_grant"] = self._new_grant(txn, decider, f"{INFRA}.decide.{policy.domain}",
+                                                           INSTALLATION, p["id"])
+            return (cid, token), details
+        return self._admin(actor, "domain.register", op)
 
     # record constructors (inside a write transaction)
 
@@ -370,81 +550,93 @@ class Authority:
     def create_principal(self, actor: str, kind: str, label: str, namespace: Optional[str] = None) -> str:
         home = Scope(namespace=namespace) if namespace else INSTALLATION
 
-        def op(txn, p, can_administer, can_grant, refuse):
-            if not can_administer(home):
+        def op(txn, p, can, refuse):
+            if not can.administer(home):
                 refuse(f"may not create principals in {home}")
             pid = self._new_principal(txn, kind, label, namespace, p["id"])
             return pid, {"target": pid, "kind": kind, "namespace": namespace}
         return self._admin(actor, "principal.create", op)
 
     def rename_principal(self, actor: str, principal_id: str, label: str) -> None:
-        def op(txn, p, can_administer, can_grant, refuse):
+        def op(txn, p, can, refuse):
             q = txn.get("principals", principal_id) or refuse("no such principal")
-            if not can_administer(self._home(q)):
+            if not can.administer(self._home(q)):
                 refuse("may not change this principal")
+            if q["id"] != p["id"]:
+                why = self._covers(txn, can, principal_id)
+                if why:
+                    refuse(why)
             txn.put("principals", principal_id, {**q, "label": label})
             return None, {"target": principal_id}
         self._admin(actor, "principal.rename", op)
 
     def set_status(self, actor: str, principal_id: str, status: str) -> None:
+        """Disabling and re-enabling both need coverage of every grant the principal holds: one takes
+        them away, the other restores them."""
         if status not in ("active", "disabled"):
             raise ValueError("status: active or disabled")
 
-        def op(txn, p, can_administer, can_grant, refuse):
+        def op(txn, p, can, refuse):
             q = txn.get("principals", principal_id) or refuse("no such principal")
-            if not can_administer(self._home(q)):
+            if not can.administer(self._home(q)):
                 refuse("may not change this principal")
-            # re-enabling restores the principal's grants: the actor must be able to grant them
-            if status == "active":
-                for g in self._grants_of(txn, principal_id):
-                    if not can_grant(g["role"], Scope.from_dict(g["scope"])):
-                        refuse(f"re-enabling would restore {g['role']} on {Scope.from_dict(g['scope'])}")
+            why = self._covers(txn, can, principal_id)
+            if why:
+                refuse(("re-enabling" if status == "active" else "disabling") + ": " + why)
             txn.put("principals", principal_id, {**q, "status": status})
             return None, {"target": principal_id, "status": status}
-        self._admin(actor, "principal.status", op)
+        self._admin(actor, "principal.status", op, guard_last_admin=True)
 
     def issue_credential(self, actor: str, principal_id: str, scope: Optional[Scope] = None,
                          expires_in: Optional[float] = None) -> Tuple[str, str]:
         """A new credential for a principal - rotation is issue + revoke, the principal's id
         unchanged. Issuing one is acting as that principal: the actor must be able to grant
-        everything the principal holds within the credential's scope."""
+        everything the principal holds within the credential's scope; the credential's ceiling is
+        what the actor can grant, now."""
         limit = scope or INSTALLATION
         if expires_in is not None and (not isinstance(expires_in, (int, float)) or isinstance(expires_in, bool)
                                        or not math.isfinite(expires_in) or expires_in <= 0):
             raise ValueError(f"expires_in {expires_in!r}: a finite number of seconds above 0, or None")
 
-        def op(txn, p, can_administer, can_grant, refuse):
+        def op(txn, p, can, refuse):
             q = txn.get("principals", principal_id) or refuse("no such principal")
-            if not can_administer(self._home(q)):
+            if not can.administer(self._home(q)):
                 refuse("may not issue credentials for this principal")
             for g in self._grants_of(txn, principal_id):
-                gs = Scope.from_dict(g["scope"])
-                inside = limit if gs.contains(limit) else gs if limit.contains(gs) else None
-                if inside is not None and not can_grant(g["role"], inside):
+                inside = Scope.from_dict(g["scope"]).intersect(limit)
+                if inside is not None and not can.grant(g["role"], inside):
                     refuse(f"the credential would carry {g['role']} on {inside}")
             expires_at = self.clock() + expires_in if expires_in is not None else None
-            cid, token = self._new_credential(txn, principal_id, scope, expires_at, p["id"],
-                                              ceiling=txn.actor_admin)
+            cid, token = self._new_credential(txn, principal_id, scope, expires_at, p["id"], ceiling=can.ceiling)
             return (cid, token), {"target": principal_id, "credential": cid, "scope": limit.to_dict(),
                                   "expires_at": expires_at}
         return self._admin(actor, "credential.issue", op)
 
-    def revoke_credential(self, actor: str, credential_id: str) -> None:
-        def op(txn, p, can_administer, can_grant, refuse):
+    def revoke_credential(self, actor: str, credential_id: str, even_if_last: bool = False) -> None:
+        """Revoke a credential: one's own always (even the last infrastructure administrator's, but
+        only with even_if_last=True - explicit); another principal's only with coverage of all its
+        grants."""
+        def op(txn, p, can, refuse):
             c = txn.get("credentials", credential_id) or refuse("no such credential")
             q = txn.get("principals", c["principal_id"])
-            if c["principal_id"] != p["id"] and not can_administer(self._home(q)):
-                refuse("may not revoke this credential")
+            own = c["principal_id"] == p["id"]
+            if not own:
+                if not can.administer(self._home(q)):
+                    refuse("may not revoke this credential")
+                why = self._covers(txn, can, c["principal_id"])
+                if why:
+                    refuse(why)
             if c.get("revoked_at") is None:
                 txn.put("credentials", credential_id, {**c, "revoked_at": self.clock(), "revoked_by": p["id"]})
-            return None, {"target": c["principal_id"], "credential": credential_id}
-        self._admin(actor, "credential.revoke", op)
+            return None, {"target": c["principal_id"], "credential": credential_id,
+                          "explicit_last": own and even_if_last}
+        self._admin(actor, "credential.revoke", op, guard_last_admin=True)
 
     def create_group(self, actor: str, name: str, namespace: Optional[str] = None) -> str:
         home = Scope(namespace=namespace) if namespace else INSTALLATION
 
-        def op(txn, p, can_administer, can_grant, refuse):
-            if not can_administer(home):
+        def op(txn, p, can, refuse):
+            if not can.administer(home):
                 refuse(f"may not create groups in {home}")
             key = f"group_name:{namespace or ''}:{name}"
             if txn.members(key):
@@ -456,38 +648,45 @@ class Authority:
             return gid, {"target": gid, "name": name, "namespace": namespace}
         return self._admin(actor, "group.create", op)
 
+    def _group_grants_covered(self, txn, can, refuse, group_id: str, verb: str) -> None:
+        for gr in (txn.get("grants", x) for x in txn.members(f"grants_of:{group_id}")):
+            if gr and not can.grant(gr["role"], Scope.from_dict(gr["scope"])):
+                refuse(f"{verb} would {'confer' if verb == 'membership' else 'take away'} {gr['role']} on "
+                       f"{Scope.from_dict(gr['scope'])}")
+
     def add_member(self, actor: str, group_id: str, principal_id: str) -> None:
         """Joining a group confers its grants: the actor must be able to grant every one."""
-        def op(txn, p, can_administer, can_grant, refuse):
+        def op(txn, p, can, refuse):
             g = txn.get("groups", group_id) or refuse("no such group")
             if not txn.get("principals", principal_id):
                 refuse("no such principal")
-            if not can_administer(self._home(g)):
+            if not can.administer(self._home(g)):
                 refuse("may not change this group")
-            for gr in (txn.get("grants", x) for x in txn.members(f"grants_of:{group_id}")):
-                if gr and not can_grant(gr["role"], Scope.from_dict(gr["scope"])):
-                    refuse(f"membership would confer {gr['role']} on {Scope.from_dict(gr['scope'])}")
+            self._group_grants_covered(txn, can, refuse, group_id, "membership")
             txn.index_add(f"member_of:{principal_id}", group_id)
             txn.index_add(f"members:{group_id}", principal_id)
             return None, {"target": group_id, "principal": principal_id}
         self._admin(actor, "group.add_member", op)
 
     def remove_member(self, actor: str, group_id: str, principal_id: str) -> None:
-        def op(txn, p, can_administer, can_grant, refuse):
+        """Leaving a group takes its grants away: the actor must be able to grant every one (an
+        application's administrator cannot strip infrastructure authority this way)."""
+        def op(txn, p, can, refuse):
             g = txn.get("groups", group_id) or refuse("no such group")
-            if not can_administer(self._home(g)):
+            if not can.administer(self._home(g)):
                 refuse("may not change this group")
+            self._group_grants_covered(txn, can, refuse, group_id, "removal")
             txn.index_remove(f"member_of:{principal_id}", group_id)
             txn.index_remove(f"members:{group_id}", principal_id)
             return None, {"target": group_id, "principal": principal_id}
-        self._admin(actor, "group.remove_member", op)
+        self._admin(actor, "group.remove_member", op, guard_last_admin=True)
 
     def grant(self, actor: str, subject: str, role: str, scope: Scope) -> str:
-        def op(txn, p, can_administer, can_grant, refuse):
+        def op(txn, p, can, refuse):
             s = txn.get("principals", subject) or txn.get("groups", subject)
             if not s:
                 refuse("no such principal or group")
-            if not can_grant(role, scope):
+            if not can.grant(role, scope):
                 refuse(f"may not grant {role} on {scope}")
             if s.get("status") == "disabled":
                 refuse("the principal is disabled")
@@ -496,22 +695,22 @@ class Authority:
         return self._admin(actor, "grant.create", op)
 
     def revoke_grant(self, actor: str, grant_id: str) -> None:
-        def op(txn, p, can_administer, can_grant, refuse):
+        def op(txn, p, can, refuse):
             g = txn.get("grants", grant_id) or refuse("no such grant")
-            if not can_grant(g["role"], Scope.from_dict(g["scope"])):
+            if not can.grant(g["role"], Scope.from_dict(g["scope"])):
                 refuse(f"may not revoke {g['role']} on {Scope.from_dict(g['scope'])}")
             txn.delete("grants", grant_id)
             txn.index_remove(f"grants_of:{g['subject']}", grant_id)
             return None, {"target": g["subject"], "grant": grant_id, "role": g["role"], "scope": g["scope"]}
-        self._admin(actor, "grant.revoke", op)
+        self._admin(actor, "grant.revoke", op, guard_last_admin=True)
 
     def new_generation(self, actor: str) -> str:
         """After restoring or copying a backup of the same authority: a new generation before it
         serves, so decisions made after the restore cannot share an identity with decisions made
-        before it. Installation administrators only."""
-        def op(txn, p, can_administer, can_grant, refuse):
-            if not can_administer(INSTALLATION):
-                refuse("installation administrators only")
+        before it. Infrastructure administrators only."""
+        def op(txn, p, can, refuse):
+            if not can.administer_infra(INSTALLATION):
+                refuse("infrastructure administrators (grundwerk.admin) only")
             gen = ids.new_id("generation")
             txn.set_meta("generation", gen)
             return gen, {"target": self.authority_id, "generation": gen}
@@ -532,9 +731,9 @@ class Authority:
         Open the Authority with for_migration=True for a store at an older schema."""
         from . import migrations
 
-        def begin(txn, p, can_administer, can_grant, refuse):
-            if not can_administer(INSTALLATION):
-                refuse("migrations are for installation administrators")
+        def begin(txn, p, can, refuse):
+            if not can.administer_infra(INSTALLATION):
+                refuse("migrations are for infrastructure administrators (grundwerk.admin)")
             meta = txn.meta()
             state = meta.get("migration")
             schema = meta.get("schema", 1)
@@ -553,7 +752,7 @@ class Authority:
             archive.create(self.store, backup_path)
             checked = archive.verify_best(self.store, backup_path)      # full, else live - recorded which
 
-            def record(txn, p, can_administer, can_grant, refuse):
+            def record(txn, p, can, refuse):
                 st = {**txn.meta()["migration"], "backup": {"path": backup_path, "verified": checked["level"]}}
                 txn.set_meta("migration", st)
                 return st, {"target": self.authority_id, "backup": st["backup"]}
@@ -561,7 +760,7 @@ class Authority:
         for version in range(state["at"], state["to"]):
             step = migrations.STEPS[version]
 
-            def run_step(txn, p, can_administer, can_grant, refuse, version=version, step=step):
+            def run_step(txn, p, can, refuse, version=version, step=step):
                 step(txn)
                 st = {**txn.meta()["migration"], "at": version + 1}
                 txn.set_meta("migration", st)
@@ -569,7 +768,7 @@ class Authority:
                 return st, {"target": self.authority_id, "from": version, "to": version + 1}
             state = self._admin(actor, "store.migration.step", run_step, migration=True)
 
-        def finish(txn, p, can_administer, can_grant, refuse):
+        def finish(txn, p, can, refuse):
             txn.set_meta("migrating", False)
             txn.set_meta("migration", None)
             return None, {"target": self.authority_id, "schema": state["to"]}
@@ -585,21 +784,23 @@ class Authority:
     def entity_hash(self, actor: str, principal_id: str) -> str:
         """The hash of a principal's public record (a version, not an identity: a rename
         changes it, the id never) - for the principal itself or an administrator of its home."""
-        def read(txn, p, can_administer, refuse):
+        def read(txn, p, can, refuse):
             q = txn.get("principals", principal_id) or refuse("no such principal")
-            if q["id"] != p["id"] and not can_administer(self._home(q)):
+            if q["id"] != p["id"] and not can.administer(self._home(q)):
                 refuse("may not read this principal")
             return hashing.digest("grundwerk:principal:v1", {"authority_id": self.authority_id, **self._public(q)})
         return self._reader(actor, read)
 
     def export(self, actor: str) -> Dict:
-        """Everything except secrets (no verifiers, no tokens) - installation administrators only."""
-        def read(txn, p, can_administer, refuse):
-            if not can_administer(INSTALLATION):
-                refuse("the export is for installation administrators")
+        """Everything except secrets (no verifiers, no tokens) - infrastructure administrators only."""
+        def read(txn, p, can, refuse):
+            if not can.administer_infra(INSTALLATION):
+                refuse("the export is for infrastructure administrators (grundwerk.admin)")
             groups = txn.all("groups")
             return {
                 "authority": self._store_identity(txn),
+                "policies": {d: {"version": pol.version, "digest": pol.digest}
+                             for d, pol in sorted(self._policies(txn).items())},
                 "principals": sorted((self._public(p) for p in txn.all("principals").values()), key=lambda x: x["id"]),
                 "groups": sorted(({**g, "members": sorted(txn.members(f"members:{gid}"))}
                                   for gid, g in groups.items()), key=lambda x: x["id"]),
@@ -610,9 +811,9 @@ class Authority:
         return self._reader(actor, read)
 
     def log(self, actor: str, since_revision: int = 0) -> List[Dict]:
-        """The administrative log - installation administrators only."""
-        def read(txn, p, can_administer, refuse):
-            if not can_administer(INSTALLATION):
-                refuse("the log is for installation administrators")
+        """The administrative log - infrastructure administrators only."""
+        def read(txn, p, can, refuse):
+            if not can.administer_infra(INSTALLATION):
+                refuse("the log is for infrastructure administrators (grundwerk.admin)")
         self._reader(actor, read)
         return self.store.log_entries(since_revision)

@@ -49,7 +49,7 @@ def create(store: RedisStore, output: str) -> Dict:
         "format": ARCHIVE_FORMAT, "payload_format": doc["format"],
         "authority_id": doc["authority_id"], "store_id": doc["store_id"], "generation": doc["generation"],
         "revision": doc["revision"], "schema": doc["schema"],
-        "policy": meta.get("policy"), "policy_digest": meta.get("policy_digest"),
+        "policies": meta.get("policies") or {},
         "redis_version": redis_version,
         "restores_into_redis": f">= {'.'.join(map(str, _version(redis_version)))}",   # DUMP payloads
         "created_at": time.time(), "keys": len(doc["keys"]),
@@ -117,15 +117,14 @@ def verify(path: str, full: bool = False, scratch: Optional[str] = None) -> Dict
             RedisStore.restore_from(client, doc)
             store = RedisStore(client, manifest["authority_id"])
             meta = store.run(lambda t: t.meta())
-            for k in ("schema", "generation", "revision", "policy_digest"):
-                if meta.get(k) != manifest.get(k):
+            for k in ("schema", "generation", "revision", "policies"):
+                if (meta.get(k) or ({} if k == "policies" else None)) != manifest.get(k):
                     raise ValueError(f"restored {k} {meta.get(k)!r} differs from the manifest's {manifest.get(k)!r}")
             restored_keys = sum(1 for _ in client.scan_iter(match="{gw:" + manifest["authority_id"] + "}*"))
             if restored_keys != manifest["keys"]:
                 raise ValueError(f"restored {restored_keys} keys, the manifest names {manifest['keys']}")
-            if manifest.get("policy"):
-                from .authority import Authority, Policy
-                Authority(store, Policy.from_dict(manifest["policy"]))     # opens: schema and policy binding hold
+            from .authority import Authority, Policy
+            Authority(store, *[Policy.from_dict(v) for v in manifest["policies"].values()])   # opens: schema and policies hold
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return {**result, "level": "full"}

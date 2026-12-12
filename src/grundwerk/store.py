@@ -110,7 +110,7 @@ class Txn:
 
     def set_meta(self, name: str, value: Any) -> None:
         self._need_write()
-        if name not in ("generation", "policy", "policy_digest", "schema", "migrating", "migration",
+        if name not in ("generation", "policies", "schema", "migrating", "migration",
                         "bootstrap_admin", "recovery_required", "recovery_progress"):
             raise ValueError(f"meta {name!r} is not changeable")
         self._meta[name] = value
@@ -163,6 +163,7 @@ class _RedisTxn(Txn):
         out = {(k.decode() if isinstance(k, bytes) else k): json.loads(v) for k, v in raw.items()}
         if out:
             out["revision"] = int(self.pipe.get(self.k.rev) or 0)
+            out.update(self._meta)                     # this transaction's own changes, as for records
         return out
 
 

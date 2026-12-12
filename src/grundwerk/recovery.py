@@ -27,7 +27,7 @@ import time
 from typing import Dict, List, Optional
 
 from . import ids
-from .authority import TOKEN_PREFIX, Policy, _verifier
+from .authority import INFRA_ADMIN, TOKEN_PREFIX, Policy, _verifier, infra_policy
 from .scope import INSTALLATION
 from .store import RedisStore
 
@@ -54,7 +54,7 @@ def recover(store: RedisStore, handover: str, acknowledge_grants: bool = False, 
         raise RecoveryError(f"grants and memberships are restored as of the backup (revision "
                             f"{pending['backup_revision']}); changes made after it are lost - acknowledge that "
                             f"(acknowledge_grants=True / --acknowledge-grants-as-of-backup)")
-    policy = Policy.from_dict(meta["policy"])
+    every_role = _every_role(meta)
     progress = meta.get("recovery_progress")
 
     # phase 1 - the replacement credentials, handed over through a file before they exist in the store
@@ -109,7 +109,7 @@ def recover(store: RedisStore, handover: str, acknowledge_grants: bool = False, 
             txn.put("credentials", c["credential_id"], {
                 "id": c["credential_id"], "principal_id": c["principal"], "verifier": _verifier(secret),
                 "scope": INSTALLATION.to_dict(), "ceiling": [{"scope": INSTALLATION.to_dict(),
-                                                               "roles": sorted(policy.roles)}],
+                                                               "roles": every_role}],
                 "created_at": clock(), "created_by": "recovery", "expires_at": None, "revoked_at": None})
             txn.index_add(f"credentials_of:{c['principal']}", c["credential_id"])
         generation = ids.new_id("generation")
@@ -122,8 +122,49 @@ def recover(store: RedisStore, handover: str, acknowledge_grants: bool = False, 
                              "restored_at": pending["restored_at"], "generation": generation,
                              "revoked": revoked, "kept_credentials": keep_credentials,
                              "grants_acknowledged_as_of_backup": True,
-                             "issued": sorted(new_ids)},
-                 "policy_version": policy.version, "policy_digest": policy.digest})
+                             "issued": sorted(new_ids)}})
         return {"generation": generation, "revoked": revoked, "issued": sorted(new_ids)}
     result = store.run(finish, write=True, recovery=True)
     return {**result, "handover": handover, "kept_credentials": keep_credentials}
+
+
+def _every_role(meta: Dict) -> List[str]:
+    apps = {d: Policy.from_dict(v) for d, v in (meta.get("policies") or {}).items()}
+    pols = [infra_policy(apps), *apps.values()]
+    return sorted(set().union(*(p.roles for p in pols)))
+
+
+def local_admin(store: RedisStore, principal_id: str, handover: str, clock=time.time) -> Dict:
+    """The documented local recovery when no usable infrastructure administrator is left (every
+    one disabled, or their credentials revoked): authenticated, like `recover`, by access to the
+    store itself. Gives `principal_id` grundwerk.admin on the installation if it lacks it, issues a
+    credential with the whole ceiling into a new 0600 handover file, and logs it."""
+    meta = store.run(lambda t: t.meta())
+    every_role = _every_role(meta)
+    cid = ids.new_id("credential")
+    token = f"{TOKEN_PREFIX}.{cid}.{secrets.token_urlsafe(32)}"
+    _write_handover(handover, {"authority_id": store.authority_id, "created_at": clock(),
+                               "credentials": [{"principal": principal_id, "credential_id": cid, "token": token}]})
+
+    def tx(txn):
+        p = txn.get("principals", principal_id)
+        if not p:
+            raise RecoveryError(f"no principal {principal_id}")
+        if p["status"] != "active":
+            txn.put("principals", principal_id, {**p, "status": "active"})
+        holds = any((txn.get("grants", g) or {}).get("role") == INFRA_ADMIN and
+                    (txn.get("grants", g) or {}).get("scope") == {} for g in txn.members(f"grants_of:{principal_id}"))
+        if not holds:
+            gid = ids.new_id("grant")
+            txn.put("grants", gid, {"id": gid, "subject": principal_id, "role": INFRA_ADMIN, "scope": {},
+                                    "created_at": clock(), "created_by": "local-recovery"})
+            txn.index_add(f"grants_of:{principal_id}", gid)
+        txn.put("credentials", cid, {"id": cid, "principal_id": principal_id,
+                                     "verifier": _verifier(token.split(".", 2)[2]), "scope": {},
+                                     "ceiling": [{"scope": {}, "roles": every_role}], "created_at": clock(),
+                                     "created_by": "local-recovery", "expires_at": None, "revoked_at": None})
+        txn.index_add(f"credentials_of:{principal_id}", cid)
+        txn.log({"at": clock(), "actor": "local-recovery", "op": "store.local_admin", "target": principal_id,
+                 "details": {"credential": cid, "granted_admin": not holds}})
+    store.run(tx, write=True)
+    return {"principal": principal_id, "credential": cid, "handover": handover}

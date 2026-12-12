@@ -90,7 +90,7 @@ def test_an_interrupted_migration_holds_the_store_and_resumes(make_store, monkey
     assert meta["migrating"] and meta["schema"] == 2 and meta["migration"]["at"] == 2    # step 1 committed
     with pytest.raises(Migrating):
         a.create_group(admin, "during", "ns-a")                         # writes wait
-    assert a.check(admin, NS_A, {"admin"}).allowed                     # decisions continue
+    assert a.check(admin, NS_A, {"test.admin"}).allowed                     # decisions continue
     result = a.migrate(admin, str(tmp_path / "not-used.json"))          # resume: no second backup
     assert result["schema"] == 3 and result["backup"]["path"] == str(tmp_path / "b.json")
     assert not os.path.exists(tmp_path / "not-used.json")
@@ -102,7 +102,7 @@ def test_only_installation_administrators_migrate(make_store, monkeypatch, chain
     store, admin = old_store(make_store)
     a = Authority(store, POLICY)
     pid = a.create_principal(admin, "human", "ns admin")
-    a.grant(admin, pid, "ns-admin", NS_A)
+    a.grant(admin, pid, "test.ns-admin", NS_A)
     _, nsa = a.issue_credential(admin, pid)
     monkeypatch.setattr(migrations, "CURRENT", 3)
     with pytest.raises(NotAuthorized):

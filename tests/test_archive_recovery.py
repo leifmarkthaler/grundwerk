@@ -30,7 +30,7 @@ def other():
 def world(auth):
     alice = auth.create_principal(auth.admin, "human", "alice")
     cid, alice_token = auth.issue_credential(auth.admin, alice)
-    gid = auth.grant(auth.admin, alice, "runner", NS_A)
+    gid = auth.grant(auth.admin, alice, "test.runner", NS_A)
     return {"auth": auth, "alice": alice, "alice_cred": cid, "alice_token": alice_token, "grant": gid}
 
 
@@ -44,7 +44,7 @@ def test_an_archive_is_protected_complete_and_verifiable(world, tmp_path):
     with tarfile.open(out) as tar:
         assert sorted(tar.getnames()) == ["manifest.json", "payload.json"]
         manifest = json.loads(tar.extractfile("manifest.json").read())
-    assert manifest["policy_digest"] == POLICY.digest and manifest["restores_into_redis"].startswith(">=")
+    assert manifest["policies"]["test"] == POLICY.to_dict() and manifest["restores_into_redis"].startswith(">=")
     assert archive.verify(out)["level"] == "checksum"
     with pytest.raises(FileExistsError):
         archive.create(a.store, out)                                    # never overwrites
@@ -121,7 +121,7 @@ def test_a_restored_authority_serves_nothing_until_recovered(world, tmp_path, ot
     made.append(a.authority_id)
     assert archive.restore(client, out)["recovery_required"]
     restored = Authority(RedisStore(client, a.authority_id), POLICY)    # it opens - and refuses to serve
-    d = restored.check(a.admin, INSTALLATION, {"admin"})
+    d = restored.check(a.admin, INSTALLATION, {"test.admin"})
     assert d.outcome == "unavailable" and "recovery pending" in d.reason
     with pytest.raises(RecoveryPending):
         restored.create_group(a.admin, "g", "ns-a")
@@ -168,16 +168,16 @@ def test_recovery_rotates_every_credential_and_states_what_comes_back(world, tmp
     result = recover(store, str(tmp_path / "h.json"), acknowledge_grants=True, reissue=[a.admin_id, world["alice"]])
     assert result["revoked"] >= 2 and not result["kept_credentials"]
     r = Authority(store, POLICY)
-    assert r.check(world["alice_token"], NS_A, {"runner"}).outcome == "unauthenticated"   # revoked again
-    assert r.check(a.admin, INSTALLATION, {"admin"}).outcome == "unauthenticated"        # every old one
+    assert r.check(world["alice_token"], NS_A, {"test.runner"}).outcome == "unauthenticated"   # revoked again
+    assert r.check(a.admin, INSTALLATION, {"test.admin"}).outcome == "unauthenticated"        # every old one
     handover = json.load(open(tmp_path / "h.json"))
     assert oct(os.stat(tmp_path / "h.json").st_mode & 0o777) == "0o600"
     tokens = {c["principal"]: c["token"] for c in handover["credentials"]}
-    assert r.check(tokens[a.admin_id], INSTALLATION, {"admin"}).allowed
+    assert r.check(tokens[a.admin_id], INSTALLATION, {"test.admin"}).allowed
     # the grant revoked after the backup is back - as acknowledged; an administrator revokes it again
-    assert r.check(tokens[world["alice"]], NS_A, {"runner"}).allowed
-    new_gen = r.check(tokens[a.admin_id], INSTALLATION, {"admin"}).store["generation"]
-    assert new_gen != a.check(a.admin, INSTALLATION, {"admin"}).store["generation"]
+    assert r.check(tokens[world["alice"]], NS_A, {"test.runner"}).allowed
+    new_gen = r.check(tokens[a.admin_id], INSTALLATION, {"test.admin"}).store["generation"]
+    assert new_gen != a.check(a.admin, INSTALLATION, {"test.admin"}).store["generation"]
     entry = r.log(tokens[a.admin_id])[-1]
     assert entry["op"] == "store.recover" and entry["details"]["grants_acknowledged_as_of_backup"]
     with pytest.raises(RecoveryError, match="no recovery pending"):
@@ -200,10 +200,10 @@ def test_an_interrupted_recovery_resumes_with_the_same_handover(world, tmp_path,
     with pytest.raises(RuntimeError, match="crashed"):
         recover(store, str(tmp_path / "h.json"), acknowledge_grants=True)
     first = json.load(open(tmp_path / "h.json"))
-    assert Authority(store, POLICY).check(a.admin, INSTALLATION, {"admin"}).outcome == "unavailable"   # still held
+    assert Authority(store, POLICY).check(a.admin, INSTALLATION, {"test.admin"}).outcome == "unavailable"   # still held
     recover(store, str(tmp_path / "h.json"), acknowledge_grants=True)
     token = first["credentials"][0]["token"]
-    assert Authority(store, POLICY).check(token, INSTALLATION, {"admin"}).allowed    # the handed-over token works
+    assert Authority(store, POLICY).check(token, INSTALLATION, {"test.admin"}).allowed    # the handed-over token works
 
 
 def test_keep_credentials_is_an_explicit_logged_exception(world, tmp_path, other):
@@ -211,5 +211,5 @@ def test_keep_credentials_is_an_explicit_logged_exception(world, tmp_path, other
     a = world["auth"]
     recover(store, str(tmp_path / "h.json"), acknowledge_grants=True, keep_credentials=True)
     r = Authority(store, POLICY)
-    assert r.check(world["alice_token"], NS_A, {"runner"}).allowed        # the revoked credential is valid again -
+    assert r.check(world["alice_token"], NS_A, {"test.runner"}).allowed        # the revoked credential is valid again -
     assert r.log(a.admin)[-1]["details"]["kept_credentials"] is True     # which is why it is the logged exception

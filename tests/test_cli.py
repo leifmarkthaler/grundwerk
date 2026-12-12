@@ -29,24 +29,24 @@ def test_init_bootstrap_check_export_new_generation(cli, monkeypatch):
     monkeypatch.setenv("GRUNDWERK_AUTHORITY", aid)
     token = json.loads(cli("bootstrap", "root")[1])["token"]
     monkeypatch.setenv("GRUNDWERK_TOKEN", token)
-    code, out = cli("check", "--namespace", "research", "--role", "admin")
+    code, out = cli("check", "--namespace", "research", "--role", "grundwerk.admin")   # infrastructure-only
     assert code == 0 and json.loads(out)["store"]["authority_id"] == aid
-    assert cli("check", "--namespace", "research", "--role", "runner")[0] == 1
+    assert cli("check", "--namespace", "research", "--role", "grundwerk.decide.app")[0] == 1
     assert token not in cli("export")[1]
     assert cli("new-generation")[1].strip().startswith("gen_")
 
 
 def test_later_commands_use_the_policy_bound_at_bootstrap(cli, monkeypatch, tmp_path):
     pol = tmp_path / "policy.json"
-    pol.write_text(json.dumps({"administers": {"owner": ["owner", "reader"]}, "bootstrap_role": "owner",
-                               "version": "app/1"}))
+    pol.write_text(json.dumps({"domain": "app", "administers": {"app.owner": ["app.owner", "app.reader"]},
+                               "bootstrap_role": "app.owner", "version": "app/1"}))
     aid = cli("init")[1].strip()
     cli.made.append(aid)
     monkeypatch.setenv("GRUNDWERK_AUTHORITY", aid)
     token = json.loads(cli("bootstrap", "root", "--policy", str(pol))[1])["token"]
     monkeypatch.setenv("GRUNDWERK_TOKEN", token)
-    code, out = cli("check", "--namespace", "x", "--role", "owner")
-    assert code == 0 and json.loads(out)["policy_version"] == "app/1"     # not the generic policy
+    code, out = cli("check", "--namespace", "x", "--role", "app.owner")
+    assert code == 0 and json.loads(out)["policy_version"] == "app/1"     # the registered application policy
 
 
 def test_backup_restore_recover_and_migrate_commands_external(cli, monkeypatch, tmp_path):
@@ -68,6 +68,6 @@ def test_backup_restore_recover_and_migrate_commands_external(cli, monkeypatch, 
         assert result["revoked"] >= 1
         new = json.load(open(tmp_path / "h.json"))["credentials"][0]["token"]
         monkeypatch.setenv("GRUNDWERK_TOKEN", new)
-        assert cli("--redis", other, "check", "--namespace", "x", "--role", "admin")[0] == 0
+        assert cli("--redis", other, "check", "--namespace", "x", "--role", "grundwerk.admin")[0] == 0
     finally:
         drop(redis_client(db=14), aid)

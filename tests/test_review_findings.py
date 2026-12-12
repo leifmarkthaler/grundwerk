@@ -15,22 +15,22 @@ NS_A = Scope(namespace="ns-a")
 def test_p0_a_delegated_credential_does_not_inherit_later_privileges(auth):
     nsa = auth.create_principal(auth.admin, "human", "ns admin")
     _, nsa_token = auth.issue_credential(auth.admin, nsa)
-    auth.grant(auth.admin, nsa, "ns-admin", NS_A)
+    auth.grant(auth.admin, nsa, "test.ns-admin", NS_A)
     bob = auth.create_principal(nsa_token, "human", "bob", "ns-a")
     _, bob_token = auth.issue_credential(nsa_token, bob)       # the ns admin holds bob's token
-    auth.grant(auth.admin, bob, "admin", INSTALLATION)         # later: bob becomes installation admin
-    d = auth.check(bob_token, INSTALLATION, {"admin"})
+    auth.grant(auth.admin, bob, "test.admin", INSTALLATION)         # later: bob becomes installation admin
+    d = auth.check(bob_token, INSTALLATION, {"test.admin"})
     assert not d.allowed, "a credential issued by a namespace admin must stay within that admin's ceiling"
     _, fresh = auth.issue_credential(auth.admin, bob)          # bob's own admin credential works
-    assert auth.check(fresh, INSTALLATION, {"admin"}).allowed
+    assert auth.check(fresh, INSTALLATION, {"test.admin"}).allowed
 
 
 def test_p1_the_policy_cannot_be_changed_after_construction():
-    pol = Policy(administers={"admin": {"admin", "runner"}}, bootstrap_role="admin", version="v1")
+    pol = Policy(domain="test", administers={"test.admin": {"test.admin", "test.runner"}}, bootstrap_role="test.admin", version="v1")
     with pytest.raises((TypeError, AttributeError)):
-        pol.administers["admin"].add("root")
+        pol.administers["test.admin"].add("root")
     with pytest.raises(TypeError):
-        pol.administers["root"] = {"root"}
+        pol.administers["test.root"] = {"test.root"}
 
 
 @pytest.mark.parametrize("bad", [0, -1, math.inf, math.nan])
@@ -77,8 +77,8 @@ def test_p0_redis_initialization_is_atomic():
 def test_p1_an_authority_refuses_a_store_bootstrapped_under_another_policy(make_store, client):
     store = make_store()
     Authority(store, POLICY).bootstrap("root")
-    other = Policy(administers={"admin": {"admin", "runner", "ns-admin", "viewer", "root"}},
-                   bootstrap_role="admin", version="other/1")
+    other = Policy(domain="test", administers={"test.admin": {"test.admin", "test.runner", "test.ns-admin", "test.viewer", "test.root"}},
+                   bootstrap_role="test.admin", version="other/1")
     with pytest.raises(ValueError, match="policy"):
         Authority(RedisStore(client, store.authority_id), other)
 
@@ -115,7 +115,7 @@ def test_known_damage_is_refused_before_anything_is_written(auth, client):
     damaged = auth.store.k.index(f"grants_of:{pid}")
     client.set(damaged, "not a set")
     with pytest.raises(Unavailable, match="store damaged"):
-        auth.grant(auth.admin, pid, "runner", NS_A)
+        auth.grant(auth.admin, pid, "test.runner", NS_A)
     client.delete(damaged)                                                  # to read the store again
     assert all(g["subject"] != pid for g in auth.export(auth.admin)["grants"])   # no grant record written
     assert len(auth.log(auth.admin)) == log_before                          # no log entry, no revision
@@ -140,7 +140,7 @@ def test_an_ambiguous_commit_is_reported_and_may_have_been_applied(auth, monkeyp
 
 def test_export_log_and_entity_hashes_need_an_authorized_reader(auth):
     nsa = auth.create_principal(auth.admin, "human", "ns admin")
-    auth.grant(auth.admin, nsa, "ns-admin", NS_A)
+    auth.grant(auth.admin, nsa, "test.ns-admin", NS_A)
     _, nsa_token = auth.issue_credential(auth.admin, nsa)
     bob = auth.create_principal(auth.admin, "human", "bob", "ns-a")
     _, bob_token = auth.issue_credential(auth.admin, bob)
@@ -157,17 +157,17 @@ def test_export_log_and_entity_hashes_need_an_authorized_reader(auth):
 
 def test_delegated_credentials_do_not_follow_later_membership_or_reactivation(auth):
     nsa = auth.create_principal(auth.admin, "human", "ns admin")
-    auth.grant(auth.admin, nsa, "ns-admin", NS_A)
+    auth.grant(auth.admin, nsa, "test.ns-admin", NS_A)
     _, nsa_token = auth.issue_credential(auth.admin, nsa)
     bob = auth.create_principal(nsa_token, "human", "bob", "ns-a")
     _, delegated = auth.issue_credential(nsa_token, bob)
     powerful = auth.create_group(auth.admin, "powerful")
-    auth.grant(auth.admin, powerful, "admin", INSTALLATION)
+    auth.grant(auth.admin, powerful, "test.admin", INSTALLATION)
     auth.add_member(auth.admin, powerful, bob)                                    # later, by the installation admin
-    assert not auth.check(delegated, INSTALLATION, {"admin"}).allowed
-    assert not auth.check(delegated, NS_A, {"admin"}).allowed
+    assert not auth.check(delegated, INSTALLATION, {"test.admin"}).allowed
+    assert not auth.check(delegated, NS_A, {"test.admin"}).allowed
     auth.set_status(auth.admin, bob, "disabled")
     auth.set_status(auth.admin, bob, "active")                                    # re-activated
-    assert not auth.check(delegated, INSTALLATION, {"admin"}).allowed
+    assert not auth.check(delegated, INSTALLATION, {"test.admin"}).allowed
     _, own = auth.issue_credential(auth.admin, bob)                               # issued by the installation admin:
-    assert auth.check(own, INSTALLATION, {"admin"}).allowed                       # follows grants (intended)
+    assert auth.check(own, INSTALLATION, {"test.admin"}).allowed                       # follows grants (intended)

@@ -71,6 +71,24 @@ Persistence, lifecycle, backup and recovery (A3, decision 0010):
 - Migrations take an archive (full, else live verification). `grundwerk doctor`.
 - Core dependencies: redis, httpx, pydantic; `[server]`: fastapi, uvicorn.
 
+Two policies, one engine (A4 part 1, decision 0011):
+
+- Roles carry their domain (`grundwerk.*`, `gleitzeit.*`); Grundwerk's infrastructure policy is code
+  (`grundwerk.admin`, `grundwerk.decide.<domain>`); application policies registered per domain, bound
+  by digest - several per authority. Bootstrap without one: an infrastructure-only authority (the
+  generic default policy is gone). Schema 1 changed in place (nothing released).
+- Each administering role grants only its own domain's roles; changing another principal, revoking
+  its credentials or removing it from a group needs coverage of all its grants, group-derived ones
+  included; the last usable infrastructure administrator is protected (explicit self-revocation and
+  `grundwerk local-admin` stay).
+- `register_domain` establishes the new domain's first administrator atomically; `decide_for` asks on
+  behalf of an application in one transaction, refusing a requester without `grundwerk.decide.<domain>`
+  without revealing anything about the subject.
+- Infrastructure operations (export, log, new generation, migration, registration) need
+  `grundwerk.admin`. Tested: cross-domain escalation, removal through groups, ceilings after later
+  grants, a second domain, last-administrator protection, oracle isolation (both protections'
+  tests fail with the protection removed).
+
 Next (server-draft.md 8.7): A4 server API and the two policies
 (`grundwerk.*` infrastructure roles, Pydantic models), A5 atomic provisioning and legacy migration,
 A6 HTTPX client, A7 isolation tests, then the node registry.

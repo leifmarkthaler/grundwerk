@@ -46,7 +46,7 @@ def test_one_service_per_data_directory_and_commands_beside_it(base, capsys):
             service.serve(d)                                           # a second service is refused
         token = json.loads(run(capsys, "--data-dir", d, "bootstrap", "root")[1])["token"]   # uses the running Redis
         os.environ["GRUNDWERK_TOKEN"] = token
-        assert run(capsys, "--data-dir", d, "check", "--namespace", "x", "--role", "admin")[0] == 0
+        assert run(capsys, "--data-dir", d, "check", "--namespace", "x", "--role", "grundwerk.admin")[0] == 0
     finally:
         os.environ.pop("GRUNDWERK_TOKEN", None)
         stop.set()
@@ -72,9 +72,9 @@ def test_managed_backup_restore_recover_and_doctor(base, capsys, monkeypatch):
     handover = os.path.join(base, "h.json")
     json.loads(run(capsys, "--data-dir", d2, "recover", "--handover", handover, "--acknowledge-grants-as-of-backup")[1])
     monkeypatch.setenv("GRUNDWERK_TOKEN", json.load(open(handover))["credentials"][0]["token"])
-    assert run(capsys, "--data-dir", d2, "check", "--namespace", "x", "--role", "admin")[0] == 0
+    assert run(capsys, "--data-dir", d2, "check", "--namespace", "x", "--role", "grundwerk.admin")[0] == 0
     monkeypatch.setenv("GRUNDWERK_TOKEN", token)                          # the old token: rotated away
-    assert run(capsys, "--data-dir", d2, "check", "--namespace", "x", "--role", "admin")[0] == 1
+    assert run(capsys, "--data-dir", d2, "check", "--namespace", "x", "--role", "grundwerk.admin")[0] == 1
 
 
 def test_a_data_directory_with_a_lost_store_does_not_start(base):
