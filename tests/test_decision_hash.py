@@ -85,9 +85,9 @@ def test_live_decisions_verify(auth):
     for d in (auth.check(token, Scope(namespace="ns-a"), {"test.runner"}),
               auth.check(token, Scope(namespace="ns-b"), {"test.runner"}),           # denied
               auth.check("not-a-token", Scope(namespace="ns-a"), {"test.runner"})):  # unauthenticated
-        body = d.to_dict()
-        assert hashing.decision_hash_version(d.decision_hash) == "v3"
-        assert hashing.verify_decision(body) and d.decision_hash == independent_v3(body)
+        body = d.to_dict()                         # v4 since 0.1.5: v3's construction, its own tag
+        assert hashing.decision_hash_version(d.decision_hash) == "v4"
+        assert hashing.verify_decision(body) and d.decision_hash == independent_v3(body, "v4")
 
 
 def test_the_client_keeps_the_body_it_received(auth):
@@ -125,11 +125,13 @@ def test_the_client_keeps_the_body_it_received(auth):
 
 # ---------------------------------------------------------------- v3 (RFC 8785)
 
-def independent_v3(body):
-    """v3 from the documentation with the rfc8785 package and hashlib - no grundwerk code."""
+def independent_v3(body, version="v3"):
+    """v3 (or v4: the same construction, its own tag) from the documentation with the rfc8785
+    package and hashlib - no grundwerk code."""
     import rfc8785
     rest = {k: v for k, v in body.items() if k != "decision_hash"}
-    return "grundwerk:decision:v3:sha256:" + hashlib.sha256(b"grundwerk:decision:v3\x00" + rfc8785.dumps(rest)).hexdigest()
+    tag = f"grundwerk:decision:{version}".encode()
+    return tag.decode() + ":sha256:" + hashlib.sha256(tag + b"\x00" + rfc8785.dumps(rest)).hexdigest()
 
 
 def v3_named(name):
@@ -139,8 +141,8 @@ def v3_named(name):
 @pytest.mark.parametrize("v", V3["vectors"], ids=[v["name"] for v in V3["vectors"]])
 def test_v3_vectors(v):
     body = v["body"]
-    assert hashing.decision_hash(body) == v["decision_hash"] == independent_v3(body)
-    assert hashing.decision_canonical(body).decode("utf-8") == v["canonical_utf8"]
+    assert hashing.decision_hash(body, "v3") == v["decision_hash"] == independent_v3(body)
+    assert hashing.decision_canonical(body, "v3").decode("utf-8") == v["canonical_utf8"]
     assert hashing.verify_decision(body)
     # through the client's strict parser, as received over the wire
     assert hashing.verify_decision(hashing.strict_loads(json.dumps(body, ensure_ascii=True).encode()))
@@ -167,7 +169,7 @@ def test_v3_invalid_inputs_are_refused_where_the_vector_says(bad):
         return
     body = hashing.strict_loads(raw)
     with pytest.raises(ValueError):
-        hashing.decision_hash(body)
+        hashing.decision_hash(body, "v3")
     assert not hashing.verify_decision(dict(body, decision_hash="grundwerk:decision:v3:sha256:" + "0" * 64))
 
 
@@ -179,12 +181,14 @@ def test_version_dispatch_is_strict():
     assert not hashing.verify_decision(dict(v3, decision_hash="sha256:" + h3.rsplit(":", 1)[1]))
     assert not hashing.verify_decision(dict(v2, decision_hash="grundwerk:decision:v3:sha256:"
                                             + v2["decision_hash"].split(":", 1)[1]))
-    for unknown in ("grundwerk:decision:v4:sha256:" + "0" * 64, "grundwerk:decision:v3:sha512:" + "0" * 128,
+    for unknown in ("grundwerk:decision:v5:sha256:" + "0" * 64, "grundwerk:decision:v3:sha512:" + "0" * 128,
                     "grundwerk:decision:v3:sha256:" + "0" * 63, "grundwerk:decision:v3:sha256:" + "A" * 64,
                     "sha256:" + "g" * 64, "", None, 7):
         assert hashing.decision_hash_version(unknown) is None
         assert not hashing.verify_decision(dict(v3, decision_hash=unknown))
     with pytest.raises(ValueError):
+        hashing.decision_hash(v3, "v5")
+    with pytest.raises(ValueError):                 # v4 needs context and nonce in the body
         hashing.decision_hash(v3, "v4")
     for not_a_decision in (None, [], "x", 1):
         assert not hashing.verify_decision(not_a_decision)

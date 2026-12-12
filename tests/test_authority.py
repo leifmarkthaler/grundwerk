@@ -197,7 +197,7 @@ def test_a_decision_names_the_state_it_used(auth):
     assert d.matched_grants == [g] and d.matched_roles == ["test.runner"] and d.policy_version == "test-roles/1"
     assert set(d.store) == {"authority_id", "store_id", "generation", "revision"}
     assert d.store["revision"] == auth.log(auth.admin)[-1]["revision"]
-    assert d.decision_hash.startswith("grundwerk:decision:v3:sha256:")
+    assert d.decision_hash.startswith("grundwerk:decision:v4:sha256:")         # v4 since 0.1.5
     later = auth.check(token, NS_A, {"test.runner", "test.admin"})
     assert later.decision_hash != d.decision_hash or later.at == d.at
 

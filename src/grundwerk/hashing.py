@@ -18,15 +18,20 @@ def digest(domain: str, value: Any) -> str:
 
 # ---------------------------------------------------------------- decisions (docs/decision-hash.md)
 #
-# v3 (0.1.2, current): RFC 8785 (JCS, the maintained `rfc8785` package), identifier
+# v4 (0.1.5, current): v3's construction with its own tag; the body always has `context` and
+#   `nonce` (null when not given), which must satisfy the v4 rules (check_context, check_nonce).
+#   Identifier "grundwerk:decision:v4:sha256:<hex>".
+# v3 (0.1.2-0.1.4): RFC 8785 (JCS, the maintained `rfc8785` package), identifier
 #   "grundwerk:decision:v3:sha256:<hex>" - reproducible in any language.
 # v2 (0.1.0-0.1.1, legacy): Python's sorted-key compact JSON, identifier "sha256:<hex>" - still
 #   verified exactly as before, never reinterpreted.
 
 DECISION_TAG_V2 = "grundwerk:decision:v2"
 DECISION_TAG_V3 = "grundwerk:decision:v3"
-DECISION_TAG = DECISION_TAG_V3                     # what new decisions get
+DECISION_TAG_V4 = "grundwerk:decision:v4"
+DECISION_TAG = DECISION_TAG_V4                     # what new decisions get
 _V3_PREFIX = DECISION_TAG_V3 + ":sha256:"
+_V4_PREFIX = DECISION_TAG_V4 + ":sha256:"
 _HEX = frozenset("0123456789abcdef")
 
 
@@ -36,11 +41,17 @@ def _preimage(body: Mapping[str, Any]) -> dict:
     return {k: v for k, v in body.items() if k != "decision_hash"}
 
 
-def decision_canonical(body: Mapping[str, Any], version: str = "v3") -> bytes:
+def decision_canonical(body: Mapping[str, Any], version: str = "v4") -> bytes:
     """The bytes a decision's hash is computed over (`decision_hash` left out). v3: RFC 8785 - refuses
     NaN/infinities, integers beyond +-(2^53-1) and strings that are not valid Unicode (lone
     surrogates). v2: the legacy encoding."""
     rest = _preimage(body)
+    if version == "v4":
+        if "context" not in rest or "nonce" not in rest:
+            raise ValueError("a v4 decision has the fields context and nonce")
+        check_context(rest["context"])
+        check_nonce(rest["nonce"])
+        version = "v3"                              # the same canonical form; the tag differs
     if version == "v3":
         import rfc8785
         try:
@@ -53,21 +64,21 @@ def decision_canonical(body: Mapping[str, Any], version: str = "v3") -> bytes:
     raise ValueError(f"unknown decision hash version {version!r}")
 
 
-def decision_hash(body: Mapping[str, Any], version: str = "v3") -> str:
+def decision_hash(body: Mapping[str, Any], version: str = "v4") -> str:
     """The hash of a decision: `body` as received (every field, also ones this version does not know),
-    `decision_hash` itself left out. Default: v3, what new decisions get."""
-    tag = {"v3": DECISION_TAG_V3, "v2": DECISION_TAG_V2}.get(version)
+    `decision_hash` itself left out. Default: v4, what new decisions get (until 0.1.4: v3)."""
+    tag = {"v4": DECISION_TAG_V4, "v3": DECISION_TAG_V3, "v2": DECISION_TAG_V2}.get(version)
     if tag is None:
         raise ValueError(f"unknown decision hash version {version!r}")
     hexd = hashlib.sha256(tag.encode("utf-8") + b"\x00" + decision_canonical(body, version)).hexdigest()
-    return (_V3_PREFIX if version == "v3" else "sha256:") + hexd
+    return {"v4": _V4_PREFIX, "v3": _V3_PREFIX}.get(version, "sha256:") + hexd
 
 
 def decision_hash_version(h: Any) -> Optional[str]:
-    """"v3", "v2", or None for anything else (an unknown version, a malformed hash)."""
+    """"v4", "v3", "v2", or None for anything else (an unknown version, a malformed hash)."""
     if not isinstance(h, str):
         return None
-    for prefix, version in ((_V3_PREFIX, "v3"), ("sha256:", "v2")):
+    for prefix, version in ((_V4_PREFIX, "v4"), (_V3_PREFIX, "v3"), ("sha256:", "v2")):
         if h.startswith(prefix):
             rest = h[len(prefix):]
             return version if len(rest) == 64 and set(rest) <= _HEX else None

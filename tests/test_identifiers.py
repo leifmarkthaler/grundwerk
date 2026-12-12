@@ -243,7 +243,7 @@ def test_kept_a_store_written_by_0_1_3_opens_and_its_legacy_domain_still_works(l
     assert d.outcome == "allowed" and d.domain == "café" and d.policy_digest == fx["policies"]["café"]
     from grundwerk import hashing
     assert hashing.verify_decision(fx["decision"]) and hashing.verify_decision(d.to_dict())
-    assert d.decision_hash.startswith("grundwerk:decision:v3:sha256:")
+    assert d.decision_hash.startswith("grundwerk:decision:v4:sha256:")         # v4 since 0.1.5
     # legacy names are served as stored, and administration of other fields leaves them alone
     labels = {p["id"]: p["label"] for p in a.list_principals(fx["tokens"]["admin"])}
     assert labels[fx["ids"]["admin"]] == "root‮" and labels[fx["ids"]["runner"]] == "runner\n"

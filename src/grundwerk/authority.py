@@ -333,40 +333,53 @@ class Authority:
             d.reason = "no matching grant"
         return d
 
-    def _decide(self, txn: Txn, token: str, scope: Scope, roles: Set[str]) -> Decision:
+    def _decide(self, txn: Txn, token: str, scope: Scope, roles: Set[str], bind=(None, None)) -> Decision:
         d = self._base_decision(txn, scope, roles)
         if txn.meta().get("recovery_required"):
             d.outcome, d.reason = "unavailable", "recovery pending - restored from a backup"
-            return self._seal(d)
+            return self._seal(d, bind)
         cred, p, why = self._authenticate(txn, token)
         if not p:
             d.outcome, d.reason = "unauthenticated", why
-            return self._seal(d)
-        return self._seal(self._judge(txn, d, cred, p, scope, roles))
+            return self._seal(d, bind)
+        return self._seal(self._judge(txn, d, cred, p, scope, roles), bind)
 
-    def _seal(self, d: Decision) -> Decision:
+    def _seal(self, d: Decision, bind=(None, None)) -> Decision:
+        """Hash the decision (v4), with the caller's context and nonce echoed - they are attached
+        after the judgement: policy evaluation never sees them."""
+        d.context, d.nonce = bind
         d.decision_hash = hashing.decision_hash(d.to_dict())
         return d
 
+    @staticmethod
+    def _bind(context, nonce):
+        """Validated before any transaction; a ContextError (ValueError) is never a decision."""
+        return hashing.check_context(context), hashing.check_nonce(nonce)
+
     # ------------------------------------------------------------ the check
 
-    def check(self, credential: str, scope: Scope, any_of_roles: Iterable[str]) -> Decision:
+    def check(self, credential: str, scope: Scope, any_of_roles: Iterable[str], context=None,
+              nonce: Optional[str] = None) -> Decision:
         """May the holder of `credential` act with one of `any_of_roles` (one domain) on `scope`?
-        For trusted local callers; an application service asks through decide_for."""
+        For trusted local callers; an application service asks through decide_for. `context` and
+        `nonce` (v4 rules, docs/decision-hash.md) are echoed in the decision, never evaluated."""
         roles = set(any_of_roles)
+        bind = self._bind(context, nonce)
         try:
-            return self.store.run(lambda txn: self._decide(txn, credential, scope, roles))
+            return self.store.run(lambda txn: self._decide(txn, credential, scope, roles, bind))
         except (Unavailable, Conflict) as e:
             return self._seal(Decision(outcome="unavailable", reason=str(e), scope=scope.to_dict(),
-                                       roles_asked=sorted(roles), at=self.clock()))
+                                       roles_asked=sorted(roles), at=self.clock()), bind)
 
-    def decide_for(self, requester: str, credential: str, scope: Scope, any_of_roles: Iterable[str]) -> Decision:
+    def decide_for(self, requester: str, credential: str, scope: Scope, any_of_roles: Iterable[str],
+                   context=None, nonce: Optional[str] = None) -> Decision:
         """A decision asked by an application service (`requester`'s own credential) about someone
         else's `credential` - what /v1/decisions answers. In one transaction: the requester must
         hold `grundwerk.decide.<domain>` on a scope containing `scope` for the one domain of the
         roles asked; only then is the subject judged. A requester without it gets NotAuthorized
         and learns nothing that depends on the subject's credential."""
         roles = set(any_of_roles)
+        bind = self._bind(context, nonce)
 
         def tx(txn):
             self._held(txn)
@@ -374,21 +387,21 @@ class Authority:
             rcred, rp, why = self._authenticate(txn, requester)
             if not rp:
                 raise NotAuthorized(self._seal(Decision("unauthenticated", why, scope.to_dict(), sorted(roles),
-                                                        store=self._store_identity(txn), at=self.clock())))
+                                                        store=self._store_identity(txn), at=self.clock()), bind))
             decider = f"{INFRA}.decide.{d.domain}"
             asked = [g for g in self._usable(txn, rcred, rp) if g["role"] == decider and g["usable_scope"].contains(scope)]
             if not asked:
                 raise NotAuthorized(self._seal(Decision(
                     "denied", f"the requester may not ask decisions for {d.domain!r} on {scope}", scope.to_dict(),
                     sorted(roles), principal={"authority_id": self.authority_id, "id": rp["id"], "kind": rp["kind"]},
-                    store=self._store_identity(txn), at=self.clock())))
+                    store=self._store_identity(txn), at=self.clock()), bind))
             d.requester = {"principal": {"authority_id": self.authority_id, "id": rp["id"], "kind": rp["kind"]},
                            "matched_grants": sorted(g["id"] for g in asked)}
             cred, p, why = self._authenticate(txn, credential)
             if not p:
                 d.outcome, d.reason = "unauthenticated", why
-                return self._seal(d)
-            return self._seal(self._judge(txn, d, cred, p, scope, roles))
+                return self._seal(d, bind)
+            return self._seal(self._judge(txn, d, cred, p, scope, roles), bind)
         return self.store.run(tx)
 
     def whoami(self, credential: str) -> Optional[Dict]:
