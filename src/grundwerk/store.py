@@ -304,7 +304,7 @@ class RedisStore(Store):
 
         def read(txn):
             pipe = txn.pipe
-            keys = sorted(k.decode() for k in pipe.scan_iter(match=self.k.base + "*", count=500))
+            keys = sorted(k.decode() for k in pipe.scan_iter(match=self.k.base + ":*", count=500))
             return {"keys": [{"key": k, "dump": base64.b64encode(pipe.dump(k)).decode()} for k in keys],
                     "meta": txn.meta()}
         snap = self.run(read)
@@ -359,7 +359,7 @@ class RedisStore(Store):
 
         def read(txn):
             pipe = txn.pipe
-            keys = sorted(k.decode() for k in pipe.scan_iter(match=self.k.base + "*", count=500))
+            keys = sorted(k.decode() for k in pipe.scan_iter(match=self.k.base + ":*", count=500))
             return {k: pipe.dump(k) for k in keys}
         live = self.run(read)
         saved = {e["key"]: base64.b64decode(e["dump"]) for e in doc["keys"]}
@@ -374,22 +374,50 @@ class RedisStore(Store):
     def restore_from(client, path, replace: bool = False, mark: Optional[Dict] = None) -> str:
         """Restore one authority's keys from a backup (a file path, or a document already read and
         checked). Refuses to overwrite an existing authority unless `replace`. `mark`: meta fields
-        set in the same transaction (a restored store is marked for recovery - archive.py)."""
+        set in the same transaction (a restored store is marked for recovery - archive.py).
+
+        Atomic, also when a DUMP payload cannot load: MULTI/EXEC does not roll back a failing
+        command, so the payloads are first RESTOREd into temporary keys (same hash slot) and checked;
+        only then one transaction - guarded by WATCH on everything it touches - deletes the old keys
+        and RENAMEs the temporary ones into place, commands that cannot fail on keys that exist.
+        A failure before that leaves the existing authority untouched and removes the temporary keys."""
         import base64
+        import secrets as _secrets
         doc = RedisStore.read_backup(path) if isinstance(path, str) else path
-        prefix = "{gw:" + doc["authority_id"] + "}"
-        existing = list(client.scan_iter(match=prefix + "*", count=500))
+        base = "{gw:" + doc["authority_id"] + "}"
+        for stale in client.scan_iter(match=base + "~restore-*", count=500):     # an earlier, interrupted restore
+            client.delete(stale)
+        existing = [k.decode() if isinstance(k, bytes) else k for k in client.scan_iter(match=base + ":*", count=500)]
         if existing and not replace:
             raise ValueError(f"authority {doc['authority_id']} exists here ({len(existing)} keys) - replace=True "
                              f"to overwrite it")
-        pipe = client.pipeline(transaction=True)
-        for k in existing:
-            pipe.delete(k)
-        for e in doc["keys"]:
-            pipe.restore(e["key"], 0, base64.b64decode(e["dump"]), replace=True)
-        for name, value in (mark or {}).items():
-            pipe.hset(prefix + ":meta", name, json.dumps(value))
-        pipe.execute()                                   # one MULTI/EXEC: all keys and the mark, or none
+        tmp = f"{base}~restore-{_secrets.token_hex(6)}"
+        staged = []
+        try:
+            for e in doc["keys"]:                                  # phase 1: load and check, outside the authority
+                key = e["key"]
+                if not key.startswith(base + ":"):
+                    raise ValueError(f"backup key {key!r} is not this authority's")
+                t = tmp + key[len(base):]
+                client.restore(t, 0, base64.b64decode(e["dump"]), replace=True)     # a bad payload raises here
+                staged.append((t, key))
+            meta_tmp = next((t for t, k in staged if k == base + ":meta"), None)
+            if meta_tmp is None or client.type(meta_tmp) not in (b"hash", "hash"):
+                raise ValueError("the backup has no authority meta hash")
+            with client.pipeline(transaction=True) as pipe:        # phase 2: the cutover
+                pipe.watch(*([t for t, _ in staged] + existing))
+                pipe.multi()
+                for k in existing:
+                    pipe.delete(k)
+                for t, k in staged:
+                    pipe.rename(t, k)
+                for name, value in (mark or {}).items():
+                    pipe.hset(base + ":meta", name, json.dumps(value))
+                pipe.execute()                                     # WatchError if anything moved meanwhile
+            staged = []
+        finally:
+            for t, _ in staged:                                    # not cut over: remove what was staged
+                client.delete(t)
         return doc["authority_id"]
 
     def log_entries(self, since_revision=0):

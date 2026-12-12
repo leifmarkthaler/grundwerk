@@ -52,8 +52,9 @@ class RateLimited(HeartbeatRejected):
 
 
 class Values(BaseModel):
-    """What a heartbeat reports - basic host facts; typed, unknown fields refused."""
-    model_config = ConfigDict(extra="forbid")
+    """What a heartbeat reports - basic host facts; typed, unknown fields refused, NaN and infinity
+    refused (these values feed admission later)."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     node_time: float
     scope: Optional[Literal["host", "container"]] = None    # what the values describe (decision 0015)
     memory_total_mb: Optional[int] = Field(default=None, ge=0)

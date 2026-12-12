@@ -30,6 +30,7 @@ Status codes: 401 the caller is not authenticated, 403 refused (with the decisio
 never about a judged credential), 400 invalid input, 409 a conflict (a name or domain exists), 503 the
 store is unavailable, migrating or awaiting recovery. A decision is an answer: 200 with its outcome in
 the body - only the caller's own failure is an HTTP error."""
+import json
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -185,17 +186,54 @@ def _common_handlers(app: FastAPI) -> None:
         return JSONResponse(status_code=code, content={"error": str(e)})
 
 
+class _BodyLimit:
+    """Refuse a request body above `max_bytes` (413) - by its declared length before anything is read,
+    and while reading: the body is read here chunk by chunk and abandoned as soon as it passes the
+    limit, so a body sent without a length (chunked) is never buffered beyond `max_bytes` plus one
+    chunk. A body within the limit is handed on unchanged."""
+
+    def __init__(self, app, max_bytes: int):
+        self.app, self.max = app, max_bytes
+
+    async def _refuse(self, send):
+        body = json.dumps({"error": f"request body above {self.max} bytes"}).encode()
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                                (b"connection", b"close")]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        declared = dict(scope.get("headers") or []).get(b"content-length")
+        if declared is not None and (not declared.isdigit() or int(declared) > self.max):
+            return await self._refuse(send)
+        chunks, seen = [], 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":          # the client went away
+                return
+            chunk = message.get("body", b"")
+            seen += len(chunk)
+            if seen > self.max:
+                return await self._refuse(send)
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
 def _limit_body(app: FastAPI, max_bytes: int) -> None:
-    """Refuse a request body above `max_bytes` - by its declared length, and while reading it."""
-    @app.middleware("http")
-    async def _size(request: Request, call_next):
-        declared = request.headers.get("content-length")
-        if declared and (not declared.isdigit() or int(declared) > max_bytes):
-            return JSONResponse(status_code=413, content={"error": f"request body above {max_bytes} bytes"})
-        body = await request.body()
-        if len(body) > max_bytes:
-            return JSONResponse(status_code=413, content={"error": f"request body above {max_bytes} bytes"})
-        return await call_next(request)
+    app.add_middleware(_BodyLimit, max_bytes=max_bytes)
 
 
 class _Window:

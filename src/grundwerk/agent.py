@@ -83,10 +83,7 @@ def _container_facts(cgroup: str = CGROUP) -> Dict:
         quota, _, period = cpu.partition(" ")
         if quota != "max" and quota.isdigit() and period.isdigit() and int(period):
             facts["cpus"] = round(int(quota) / int(period), 3)
-    facts.setdefault("cpus", float(os.cpu_count() or 0) or None)
-    if facts["cpus"] is None:
-        del facts["cpus"]
-    return facts
+    return facts                    # no limit readable: unknown - never the host's figures
 
 
 def _host_facts() -> Dict:
@@ -191,7 +188,7 @@ class Agent:
                     return {"node": st["node"], "heartbeats": sent}
                 time.sleep(interval_s)
 
-    def rotate(self) -> Dict:
+    def rotate(self, _restart: bool = True) -> Dict:
         """Two phases: the new token persisted (token.new) before it is confirmed; then it replaces
         the old one. A crash in between: rerun - a pending token is confirmed, or rotated again."""
         st = self.state()
@@ -203,6 +200,14 @@ class Agent:
         with open(pending) as f:
             new = f.read().strip()
         with _client(st["url"], self._path("ca.pem"), new) as c:
-            confirmed = _check(c.post("/v1/nodes/self/rotate/confirm"))
+            r = c.post("/v1/nodes/self/rotate/confirm")
+        if r.status_code == 401 and _restart:
+            # the pending credential is no longer valid (its grace expired, or a newer rotation
+            # replaced it) - it was never confirmed, so the current one still works: start over with
+            # it. A lost answer to a *successful* confirmation is not this case: then the new token
+            # works and confirming again is idempotent.
+            os.unlink(pending)
+            return self.rotate(_restart=False)
+        confirmed = _check(r)
         os.replace(pending, self._path("token"))
         return confirmed

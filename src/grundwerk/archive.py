@@ -89,6 +89,10 @@ def _read(path: str):
     return manifest, payload
 
 
+
+class FullVerificationUnavailable(RuntimeError):
+    """Full verification is impossible in this environment - not a finding about the archive."""
+
 def verify(path: str, full: bool = False, scratch: Optional[str] = None) -> Dict:
     """Check an archive. `full`: also restore it into a throwaway redis-server and open the
     authority there. Returns {"level": "checksum" | "full", ...} - never claims more than it did."""
@@ -105,22 +109,23 @@ def verify(path: str, full: bool = False, scratch: Optional[str] = None) -> Dict
               "schema": manifest["schema"], "keys": manifest["keys"]}
     if not full:
         return result
-    from .managed import ManagedError, ManagedRedis
+    from .managed import ManagedRedis
     if not shutil.which("redis-server"):
-        raise ManagedError("full verification needs redis-server on the PATH - only the checksum level is possible")
+        raise FullVerificationUnavailable("full verification needs redis-server on the PATH - only the checksum "
+                                          "level is possible")
     tmp = tempfile.mkdtemp(prefix="gw-verify-", dir=scratch)
     try:
         with ManagedRedis(os.path.join(tmp, "d"), persistent=False) as m:
             client = m.client()
             if _version(client.info("server")["redis_version"]) < _version(manifest["redis_version"]):
-                raise ValueError("the throwaway redis-server is older than the archive's source Redis")
+                raise FullVerificationUnavailable("the throwaway redis-server is older than the archive's source Redis")
             RedisStore.restore_from(client, doc)
             store = RedisStore(client, manifest["authority_id"])
             meta = store.run(lambda t: t.meta())
             for k in ("schema", "generation", "revision", "policies"):
                 if (meta.get(k) or ({} if k == "policies" else None)) != manifest.get(k):
                     raise ValueError(f"restored {k} {meta.get(k)!r} differs from the manifest's {manifest.get(k)!r}")
-            restored_keys = sum(1 for _ in client.scan_iter(match="{gw:" + manifest["authority_id"] + "}*"))
+            restored_keys = sum(1 for _ in client.scan_iter(match="{gw:" + manifest["authority_id"] + "}:*"))
             if restored_keys != manifest["keys"]:
                 raise ValueError(f"restored {restored_keys} keys, the manifest names {manifest['keys']}")
             from .authority import Authority, Policy
@@ -139,7 +144,7 @@ def verify_live(store: RedisStore, path: str) -> Dict:
     saved = {e["key"]: base64.b64decode(e["dump"]) for e in json.loads(payload)["keys"]}
 
     def read(txn):
-        keys = sorted(k.decode() for k in txn.pipe.scan_iter(match=store.k.base + "*", count=500))
+        keys = sorted(k.decode() for k in txn.pipe.scan_iter(match=store.k.base + ":*", count=500))
         return {k: txn.pipe.dump(k) for k in keys}
     live = store.run(read)
     if set(live) != set(saved) or any(live[k] != saved[k] for k in live):
@@ -148,10 +153,13 @@ def verify_live(store: RedisStore, path: str) -> Dict:
 
 
 def verify_best(store: RedisStore, path: str) -> Dict:
-    """Full verification where possible, else the live comparison - and say which."""
+    """Full verification where possible, else the live comparison - and say which. Falls back only
+    when full verification is impossible *here* (no redis-server, an older one, it cannot start);
+    an archive whose payloads do not restore or do not match fails - it must block a migration."""
+    from .managed import ManagedError
     try:
         return verify(path, full=True)
-    except Exception as e:  # noqa: BLE001 - no redis-server, or an older one than the source
+    except (FullVerificationUnavailable, ManagedError) as e:
         return {**verify_live(store, path), "full_not_possible": str(e)}
 
 

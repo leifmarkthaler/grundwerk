@@ -2,9 +2,12 @@ name: tests
 
 # Decision 0014: Linux (x86-64, ARM64) and macOS on Apple Silicon. Every test needs a real Redis -
 # a skip counts as a failure here (GRUNDWERK_CI=1), except the Docker isolation tests.
+# Run before publishing, not on every commit: started by hand (Actions -> tests -> Run workflow, or
+# `gh workflow run tests.yml --ref <branch>`) and on a release tag (v*).
 on:
+  workflow_dispatch:
   push:
-  pull_request:
+    tags: ["v*"]
 
 permissions:
   contents: read

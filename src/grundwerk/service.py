@@ -171,14 +171,15 @@ def _start_node_listener(authority, data_dir: str, listen: str, hostnames):
 
 
 def _start_api(authority, socket_path: str, group=None, ca_path=None):
-    """The HTTP API on a unix socket in a thread of this process - None without grundwerk[server].
+    """The HTTP API on a unix socket in a thread of this process (needs grundwerk[server]).
     Mode 0600 (only Grundwerk's own user); with `group`, 0660 for that group - the way a client
     running as another OS user (Gleitzeit) reaches it, while the data directory stays 0700."""
     try:
         import uvicorn
         from .server import create_app
-    except ImportError:
-        return None
+    except ImportError as e:
+        raise ManagedError(f"the API needs grundwerk[server] ({e.name} is missing): pip install 'grundwerk[server]' "
+                           f"- or serve without the API explicitly (api=False)") from e
     if os.path.exists(socket_path):
         os.unlink(socket_path)                       # ours: the lock is held, so no other service uses it
     config = uvicorn.Config(create_app(authority, ca_path=ca_path), uds=socket_path, log_level="warning",
