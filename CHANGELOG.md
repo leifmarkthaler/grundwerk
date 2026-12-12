@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 - unreleased
+## 0.1.0 - 2026-12-12
 
 The first usable release: Grundwerk's identity authority and its distributed node registry, for
 Gleitzeit. Linux (x86-64, ARM64) and macOS on Apple Silicon; Python 3.11+.

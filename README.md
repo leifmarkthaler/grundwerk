@@ -1,4 +1,4 @@
-<img src="docs/images/grundwerk.svg" alt="grundwerk" width="56">
+<img src="https://raw.githubusercontent.com/leifmarkthaler/grundwerk/v0.1.0/docs/images/grundwerk.svg" alt="grundwerk" width="56">
 
 # grundwerk.
 
@@ -12,7 +12,32 @@ It manages identities, access rights, hardware resources and services across ind
 
 Grundwerk operates independently of Gleitzeit at runtime, but its scope and development are driven by the requirements of the Gleitzeit ecosystem.
 
-Status: **planning** — not yet ready for use.
+Status: **0.1.0 (alpha)** — the identity authority and the node registry. Interfaces may still change.
+
+### In 0.1.0
+
+- **Identity and authorization**: principals, credentials, groups and scoped grants; decisions with
+  evidence; Grundwerk's infrastructure roles and per-application policies (`gleitzeit.*`) in one engine.
+- **Its own Redis** — never shared with Gleitzeit — run privately by Grundwerk; backups, verified
+  archives, atomic restore and credential-rotating recovery; schema migrations.
+- **A local HTTP API** on a unix socket and a Python client (sync and async).
+- **Nodes**: enrollment over TLS from a local CA, typed resource descriptors, heartbeats in host or
+  container scope, permission-filtered discovery; the node agent.
+- Linux (x86-64, ARM64) and macOS on Apple Silicon; Python 3.11+.
+
+Execution environments and resource admission (Gleitzeit tasks in approved containers under enforced
+limits) are planned for 0.2. The scope below is the whole project, not this release.
+
+### Install
+
+```
+pip install "grundwerk[server]"          # the service; add [node] on machines running the node agent
+grundwerk --data-dir ~/.grundwerk init    # needs redis-server on the PATH
+grundwerk --data-dir ~/.grundwerk serve
+```
+
+Documentation: [identity and the service](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.0/docs/identity.md) · [nodes](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.0/docs/nodes.md) ·
+[changelog](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.0/CHANGELOG.md)
 
 ### Scope
 

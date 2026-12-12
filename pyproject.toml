@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grundwerk"
-version = "0.0.1.dev3"
+version = "0.1.0"
 description = "Lightweight Distributed Resource Management for Gleitzeit."
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 authors = [{name = "Leif Markthaler"}]
 keywords = ["identity", "access control", "infrastructure", "resources"]
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 3 - Alpha",
     "Programming Language :: Python :: 3",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",

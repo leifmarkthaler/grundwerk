@@ -30,7 +30,7 @@ grundwerk --data-dir DIR serve --listen 0.0.0.0:8443 --tls-hostname ctl.hospital
 grundwerk --data-dir DIR node-enrollment --url https://ctl.hospital.local:8443 --label h200 --out h200.bundle
 # carry the bundle to the machine; on it:
 grundwerk node enroll --bundle h200.bundle --data-dir /var/lib/grundwerk-node --label h200 --resources res.json
-grundwerk node run --data-dir /var/lib/grundwerk-node
+grundwerk node run --data-dir /var/lib/grundwerk-node          # --interval 15 (seconds); --once: one heartbeat
 ```
 
 - An **enrollment code** (in the 0600 bundle, with the controller's URL and CA) is single-use and
