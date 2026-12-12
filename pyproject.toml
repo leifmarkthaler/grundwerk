@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grundwerk"
-version = "0.1.1"
+version = "0.1.2"
 description = "Lightweight Distributed Resource Management for Gleitzeit."
 readme = "README.md"
 license = "Apache-2.0"
@@ -26,6 +26,7 @@ dependencies = [
     "redis>=5",
     "httpx2>=2.18,<3",                 # pydantic/httpx2 (decision 0009) - the client's HTTP, unix socket and TLS
     "pydantic>=2",
+    "rfc8785>=0.1.4,<0.2",            # RFC 8785 (JCS) for decision hashes v3 - pure Python, no dependencies
 ]
 
 [project.optional-dependencies]

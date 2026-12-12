@@ -1,19 +1,22 @@
-"""The decision hash as a contract (docs/decision-hash.md): fixed vectors computed without grundwerk,
-recomputed here by grundwerk and by an independent implementation; live decisions and the client's
-received body verify; any change to the content is detected."""
+"""The decision hash as a contract (docs/decision-hash.md): fixed vectors computed without grundwerk -
+v2 (legacy, unchanged since 0.1.1) and v3 (RFC 8785, checked against the RFC author's JavaScript
+implementation) - strict version dispatch, strict parsing, live and client-received decisions."""
+import base64
 import copy
 import hashlib
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 
 import pytest
 
 from grundwerk import Scope, hashing
 
-VECTORS = json.load(open(os.path.join(os.path.dirname(__file__), "vectors", "decision-hash-v2.json"),
-                         encoding="utf-8"))["vectors"]
+HERE = os.path.dirname(__file__)
+VECTORS = json.load(open(os.path.join(HERE, "vectors", "decision-hash-v2.json"), encoding="utf-8"))["vectors"]
+V3 = json.load(open(os.path.join(HERE, "vectors", "decision-hash-v3.json"), encoding="utf-8"))
 
 
 def independent(body):
@@ -26,7 +29,7 @@ def independent(body):
 @pytest.mark.parametrize("v", VECTORS, ids=[v["name"] for v in VECTORS])
 def test_the_fixed_vectors(v):
     body = v["body"]
-    assert hashing.decision_hash(body) == v["decision_hash"] == independent(body)
+    assert hashing.decision_hash(body, "v2") == v["decision_hash"] == independent(body)
     assert hashing.verify_decision(body)
     rest = {k: x for k, x in body.items() if k != "decision_hash"}
     assert hashing.canonical(rest).decode("utf-8") == v["canonical_utf8"]
@@ -72,7 +75,7 @@ def test_bad_input_is_a_mismatch_not_an_error():
     assert not hashing.verify_decision(dict(good, decision_hash="md5:abc"))
     assert not hashing.verify_decision(dict(good, at=float("nan")))
     with pytest.raises(ValueError):
-        hashing.decision_hash(dict(good, at=float("inf")))
+        hashing.decision_hash(dict(good, at=float("inf")), "v2")
 
 
 def test_live_decisions_verify(auth):
@@ -80,9 +83,11 @@ def test_live_decisions_verify(auth):
     auth.grant(auth.admin, pid, "test.runner", Scope(namespace="ns-a"))
     _, token = auth.issue_credential(auth.admin, pid)
     for d in (auth.check(token, Scope(namespace="ns-a"), {"test.runner"}),
-              auth.check(token, Scope(namespace="ns-b"), {"test.runner"}),
-              auth.check("not-a-token", Scope(namespace="ns-a"), {"test.runner"})):
-        assert hashing.verify_decision(d.to_dict()) and d.decision_hash == independent(d.to_dict())
+              auth.check(token, Scope(namespace="ns-b"), {"test.runner"}),           # denied
+              auth.check("not-a-token", Scope(namespace="ns-a"), {"test.runner"})):  # unauthenticated
+        body = d.to_dict()
+        assert hashing.decision_hash_version(d.decision_hash) == "v3"
+        assert hashing.verify_decision(body) and d.decision_hash == independent_v3(body)
 
 
 def test_the_client_keeps_the_body_it_received(auth):
@@ -110,6 +115,130 @@ def test_the_client_keeps_the_body_it_received(auth):
         thread.join(10)
         shutil.rmtree(d, ignore_errors=True)
     # a newer server's extra field: the dataclass drops it, the received body keeps it and verifies
-    newer = VECTORS[4]["body"]
+    for newer in (VECTORS[4]["body"], v3_named("a field this version does not know, nested")["body"]):
+        dec = _decision(newer)
+        assert not hashing.verify_decision(dec.to_dict()) and hashing.verify_decision(dec.received)
     dec = _decision(newer)
     assert not hashing.verify_decision(dec.to_dict()) and hashing.verify_decision(dec.received)
+
+
+
+# ---------------------------------------------------------------- v3 (RFC 8785)
+
+def independent_v3(body):
+    """v3 from the documentation with the rfc8785 package and hashlib - no grundwerk code."""
+    import rfc8785
+    rest = {k: v for k, v in body.items() if k != "decision_hash"}
+    return "grundwerk:decision:v3:sha256:" + hashlib.sha256(b"grundwerk:decision:v3\x00" + rfc8785.dumps(rest)).hexdigest()
+
+
+def v3_named(name):
+    return next(v for v in V3["vectors"] if v["name"] == name)
+
+
+@pytest.mark.parametrize("v", V3["vectors"], ids=[v["name"] for v in V3["vectors"]])
+def test_v3_vectors(v):
+    body = v["body"]
+    assert hashing.decision_hash(body) == v["decision_hash"] == independent_v3(body)
+    assert hashing.decision_canonical(body).decode("utf-8") == v["canonical_utf8"]
+    assert hashing.verify_decision(body)
+    # through the client's strict parser, as received over the wire
+    assert hashing.verify_decision(hashing.strict_loads(json.dumps(body, ensure_ascii=True).encode()))
+
+
+def test_v3_properties_the_vectors_pin():
+    nfc, nfd = v3_named("Unicode NFC reason"), v3_named("Unicode NFD reason (same text, other bytes, other hash)")
+    assert nfc["decision_hash"] != nfd["decision_hash"]                      # no normalization
+    keys = v3_named("non-BMP key ordering (UTF-16 code units, not code points)")["canonical_utf8"]
+    assert keys.index("\U0001F600") < keys.index("\uff61")                    # UTF-16 order
+    assert '"at":0,' in v3_named("negative zero")["canonical_utf8"]            # -0 is 0
+    exp = v3_named("exponent boundaries")["canonical_utf8"]
+    for text in ('"at":10000000000000000', '"e20":100000000000000000000', '"e21":1e+21', '"e-6":0.000001',
+                 '"e-7":1e-7', '"max":1.7976931348623157e+308', '"min":5e-324'):
+        assert text in exp
+
+
+@pytest.mark.parametrize("bad", V3["invalid"], ids=[b["name"] for b in V3["invalid"]])
+def test_v3_invalid_inputs_are_refused_where_the_vector_says(bad):
+    raw = base64.b64decode(bad["json_base64"])
+    if bad["rejected_at"] == "parse":
+        with pytest.raises(ValueError):
+            hashing.strict_loads(raw)
+        return
+    body = hashing.strict_loads(raw)
+    with pytest.raises(ValueError):
+        hashing.decision_hash(body)
+    assert not hashing.verify_decision(dict(body, decision_hash="grundwerk:decision:v3:sha256:" + "0" * 64))
+
+
+def test_version_dispatch_is_strict():
+    v2, v3 = VECTORS[0]["body"], v3_named("allowed, fractional timestamp")["body"]
+    h3 = v3["decision_hash"]
+    assert hashing.decision_hash_version(v2["decision_hash"]) == "v2" and hashing.decision_hash_version(h3) == "v3"
+    # a v3 body under a v2-shaped hash, a v2 body under a v3-shaped hash: no fallback to the other rules
+    assert not hashing.verify_decision(dict(v3, decision_hash="sha256:" + h3.rsplit(":", 1)[1]))
+    assert not hashing.verify_decision(dict(v2, decision_hash="grundwerk:decision:v3:sha256:"
+                                            + v2["decision_hash"].split(":", 1)[1]))
+    for unknown in ("grundwerk:decision:v4:sha256:" + "0" * 64, "grundwerk:decision:v3:sha512:" + "0" * 128,
+                    "grundwerk:decision:v3:sha256:" + "0" * 63, "grundwerk:decision:v3:sha256:" + "A" * 64,
+                    "sha256:" + "g" * 64, "", None, 7):
+        assert hashing.decision_hash_version(unknown) is None
+        assert not hashing.verify_decision(dict(v3, decision_hash=unknown))
+    with pytest.raises(ValueError):
+        hashing.decision_hash(v3, "v4")
+    for not_a_decision in (None, [], "x", 1):
+        assert not hashing.verify_decision(not_a_decision)
+
+
+def test_v3_mutations_are_detected():
+    body = v3_named("decide_for denied, with requester")["body"]
+    for change in (lambda b: b.update(outcome="allowed"),
+                   lambda b: b["requester"]["matched_grants"].append("grnt_000000000000000a"),
+                   lambda b: b["store"].update(revision=43),
+                   lambda b: b.update(at=b["at"] + 1e-6),
+                   lambda b: b.update(reason=b["reason"] + " "),
+                   lambda b: b.update(extra=None)):
+        changed = copy.deepcopy(body)
+        change(changed)
+        assert not hashing.verify_decision(changed)
+
+
+def test_strict_parsing():
+    assert hashing.strict_loads(b'{"a":1,"b":[1,2]}') == {"a": 1, "b": [1, 2]}
+    for raw in (b'{"a":1,"a":2}', b'{"x":{"a":1,"a":1}}', b'[NaN]', b'{"a":-Infinity}', b'{"a":', b'\xff'):
+        with pytest.raises(ValueError):
+            hashing.strict_loads(raw)
+
+
+def test_the_vectors_agree_with_the_rfc_authors_javascript():
+    """RFC 8785 in another language: canonicalize 5.1.0 (vendored, tests/js) under Node. Required in CI
+    (GitHub's runners have Node); skipped locally without Node 20+."""
+    node = shutil.which("node")
+    version = subprocess.run([node, "--version"], capture_output=True, text=True).stdout if node else ""
+    if not node or int(version.lstrip("v").split(".")[0] or 0) < 20:
+        pytest.skip("cross-language check: needs Node 20+")
+    path = os.path.join(HERE, "vectors", "decision-hash-v3.json")
+    r = subprocess.run([node, os.path.join(HERE, "js", "check_vectors.mjs"), path], capture_output=True, text=True,
+                       timeout=60)
+    result = json.loads(r.stdout.strip().splitlines()[-1])
+    assert r.returncode == 0 and not result["failures"], result
+    assert result["checked"] == len(V3["vectors"]) and result["refused"] == 1
+    # and it is a real check: a wrong vector fails it
+    data = json.load(open(path, encoding="utf-8"))
+    data["vectors"][0]["canonical_utf8"] = data["vectors"][0]["canonical_utf8"].replace("granted", "grantee")
+    tmp = os.path.join(tempfile.mkdtemp(prefix="gw-v3-"), "v.json")
+    json.dump(data, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
+    bad = subprocess.run([node, os.path.join(HERE, "js", "check_vectors.mjs"), tmp], capture_output=True, text=True,
+                         timeout=60)
+    assert bad.returncode == 1 and json.loads(bad.stdout.strip().splitlines()[-1])["failures"]
+    shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
+
+
+def test_the_client_refuses_a_malformed_answer(auth):
+    from grundwerk.client import _body
+    from grundwerk.store import Unavailable
+
+    class R:
+        status_code, content = 200, b'{"outcome":"allowed","outcome":"denied"}'
+    with pytest.raises(Unavailable):
+        _body(R())

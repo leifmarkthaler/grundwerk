@@ -1,7 +1,8 @@
 name: tests
 
 # Decision 0014: Linux (x86-64, ARM64) and macOS on Apple Silicon. Every test needs a real Redis -
-# a skip counts as a failure here (GRUNDWERK_CI=1), except the Docker isolation tests.
+# a skip counts as a failure here (GRUNDWERK_CI=1), except the Docker isolation tests. Node runs the
+# cross-language decision-hash check (vendored, offline).
 # Run before publishing, not on every commit: started by hand (Actions -> tests -> Run workflow, or
 # `gh workflow run tests.yml --ref <branch>`) and on a release tag (v*).
 on:
@@ -39,6 +40,9 @@ jobs:
           fi
           redis-server --version
           redis-server --port 6396 --save '' --appendonly no --daemonize yes
+      - uses: actions/setup-node@v4        # the cross-language RFC 8785 check (tests/js) - tests only
+        with:
+          node-version: "22"
       - name: architecture
         run: uname -sm && python -c "import platform; print(platform.machine())"
       - name: install

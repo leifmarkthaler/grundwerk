@@ -40,6 +40,22 @@ class RollbackDetected(Unavailable):
     """A decision from an older state of the same store generation - the store was rolled back."""
 
 
+def _json(r) -> Any:
+    from . import hashing
+    return hashing.strict_loads(r.content)
+
+
+def _body(r) -> Any:
+    """A success response's body, strictly parsed (duplicate keys, NaN refused): a malformed answer is
+    no answer - Unavailable, never a guess."""
+    if r.status_code == 204 or not r.content:
+        return None
+    try:
+        return _json(r)
+    except ValueError as e:
+        raise Unavailable(f"grundwerk: malformed response ({e})") from None
+
+
 def _decision(d: Dict) -> Decision:
     out = Decision(**{k: d.get(k) for k in Decision.__dataclass_fields__ if k in d})
     out.received = dict(d)          # the whole body - fields this version does not know included
@@ -79,9 +95,9 @@ class _Core:
             return
         if r.status_code == 404:
             from .nodes import NotFound
-            raise NotFound(r.json().get("error", "not found") if r.content else "not found")
+            raise NotFound(_json(r).get("error", "not found") if r.content else "not found")
         try:
-            body = r.json()
+            body = _json(r)
         except ValueError:
             body = {"error": r.text[:200]}
         msg = body.get("error") or body.get("detail") or f"HTTP {r.status_code}"
@@ -137,7 +153,7 @@ class Client(_Core):
         except httpx2.HTTPError as e:
             raise Unavailable(f"grundwerk unreachable: {type(e).__name__}: {e}") from e
         self._raise(r)
-        return r.json() if r.status_code != 204 and r.content else None
+        return _body(r)
 
     # decisions
     def decide(self, credential: str, scope, roles: Iterable[str]) -> Decision:
@@ -254,7 +270,7 @@ class AsyncClient(_Core):
         except httpx2.HTTPError as e:
             raise Unavailable(f"grundwerk unreachable: {type(e).__name__}: {e}") from e
         self._raise(r)
-        return r.json() if r.status_code != 204 and r.content else None
+        return _body(r)
 
     async def decide(self, credential: str, scope, roles: Iterable[str]) -> Decision:
         d = _decision(await self._call("POST", "/v1/decisions", json=self._decision_body(credential, scope, roles)))

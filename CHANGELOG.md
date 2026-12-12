@@ -1,6 +1,26 @@
 # Changelog
 
-## 0.1.1 - 2026-12-12
+## 0.1.2 - 2026-12-12
+
+Decision hashes in RFC 8785 (JCS), so they can be reproduced in any language - the basis for keeping
+decisions as evidence across systems (and, later, for signing them). Includes 0.1.1, which was tagged
+but not uploaded to PyPI.
+
+- New decisions get v3 hashes: `grundwerk:decision:v3:sha256:<hex>` over the RFC 8785 bytes, through
+  the maintained `rfc8785` package (a new dependency: pure Python, no dependencies of its own).
+- v2 hashes (`sha256:<hex>`, 0.1.0-0.1.1) still verify exactly as before; verification dispatches
+  strictly on the version in the hash - an unknown version is not valid, never a fallback.
+- Refused: NaN, infinities, integers beyond +-(2^53-1), invalid Unicode; a malformed decision is a
+  False, never an exception.
+- The client parses responses strictly: duplicate keys, NaN and Infinity refused; a malformed answer
+  is `Unavailable`.
+- Fixed v3 vectors (UTF-16 key order outside the BMP, NFC/NFD, negative zero, exponent and safe-integer
+  boundaries, invalid inputs) computed without grundwerk and checked against the RFC author's
+  JavaScript implementation (vendored, tests only; CI runs it on every platform).
+- `docs/decision-hash.md`: both versions, strict dispatch and parsing, compatibility, how to keep a
+  decision (opaque bytes, never through an encoder that rounds numbers).
+
+## 0.1.1 - 2026-12-12 (tagged, not uploaded to PyPI - contained in 0.1.2)
 
 The decision hash as a documented contract, so an application can keep a decision as evidence and
 verify it offline (`docs/decision-hash.md`). No change to how decisions are made or hashed - every

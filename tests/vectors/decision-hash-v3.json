@@ -1,0 +1,446 @@
+{
+ "tag": "grundwerk:decision:v3",
+ "note": "computed without grundwerk: the rfc8785 package (RFC 8785/JCS) and hashlib; SHA-256 over tag + 0x00 + JCS bytes; checked against the RFC author's JavaScript canonicalize (tests/js)",
+ "vectors": [
+  {
+   "name": "allowed, fractional timestamp",
+   "body": {
+    "outcome": "allowed",
+    "reason": "granted",
+    "scope": {
+     "namespace": "lab"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [
+     "grnt_0000000000000001"
+    ],
+    "matched_roles": [
+     "gleitzeit.run"
+    ],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 42
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": null,
+    "at": 1765540800.123456,
+    "decision_hash": "grundwerk:decision:v3:sha256:9b0e2f7b4251fe392587096837ffe072a60d545509948206fb7109202318eb84"
+   },
+   "canonical_utf8": "{\"at\":1765540800.123456,\"domain\":\"gleitzeit\",\"matched_grants\":[\"grnt_0000000000000001\"],\"matched_roles\":[\"gleitzeit.run\"],\"outcome\":\"allowed\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"granted\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":42,\"store_id\":\"stor_00000000000000b2\"}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:9b0e2f7b4251fe392587096837ffe072a60d545509948206fb7109202318eb84"
+  },
+  {
+   "name": "decide_for denied, with requester",
+   "body": {
+    "outcome": "denied",
+    "reason": "no grant for these roles on this scope",
+    "scope": {
+     "namespace": "lab",
+     "kind": "model",
+     "id": "llm-a"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [],
+    "matched_roles": [],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 42
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": {
+     "principal": {
+      "authority_id": "auth_00000000000000a1",
+      "id": "prin_0000000000000003",
+      "kind": "service"
+     },
+     "matched_grants": [
+      "grnt_0000000000000009"
+     ]
+    },
+    "at": 1765540801.5,
+    "decision_hash": "grundwerk:decision:v3:sha256:29b43a0698e6e0522c8e64852331307cd571863a901ed2117f27fbca3da6e518"
+   },
+   "canonical_utf8": "{\"at\":1765540801.5,\"domain\":\"gleitzeit\",\"matched_grants\":[],\"matched_roles\":[],\"outcome\":\"denied\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"no grant for these roles on this scope\",\"requester\":{\"matched_grants\":[\"grnt_0000000000000009\"],\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000003\",\"kind\":\"service\"}},\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"id\":\"llm-a\",\"kind\":\"model\",\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":42,\"store_id\":\"stor_00000000000000b2\"}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:29b43a0698e6e0522c8e64852331307cd571863a901ed2117f27fbca3da6e518"
+  },
+  {
+   "name": "unauthenticated, nulls, zero time",
+   "body": {
+    "outcome": "unauthenticated",
+    "reason": "unknown credential",
+    "scope": {},
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": null,
+    "matched_grants": [],
+    "matched_roles": [],
+    "store": null,
+    "domain": null,
+    "policy_version": null,
+    "policy_digest": null,
+    "requester": null,
+    "at": 0.0,
+    "decision_hash": "grundwerk:decision:v3:sha256:8535d608aeade7f240a84bb9b576c5afb10367f4e55619d68b8aee2d834c4dc2"
+   },
+   "canonical_utf8": "{\"at\":0,\"domain\":null,\"matched_grants\":[],\"matched_roles\":[],\"outcome\":\"unauthenticated\",\"policy_digest\":null,\"policy_version\":null,\"principal\":null,\"reason\":\"unknown credential\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{},\"store\":null}",
+   "decision_hash": "grundwerk:decision:v3:sha256:8535d608aeade7f240a84bb9b576c5afb10367f4e55619d68b8aee2d834c4dc2"
+  },
+  {
+   "name": "Unicode NFC reason",
+   "body": {
+    "outcome": "unavailable",
+    "reason": "Wiederherstellung ausstehend – Grüße ✓",
+    "scope": {
+     "namespace": "lab"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [
+     "grnt_0000000000000001"
+    ],
+    "matched_roles": [
+     "gleitzeit.run"
+    ],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 42
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": null,
+    "at": 1765540800.123456,
+    "decision_hash": "grundwerk:decision:v3:sha256:4e09eb4c9988255f27453a6a4a4b0d57275794c96b378ad0da080e8d266162ca"
+   },
+   "canonical_utf8": "{\"at\":1765540800.123456,\"domain\":\"gleitzeit\",\"matched_grants\":[\"grnt_0000000000000001\"],\"matched_roles\":[\"gleitzeit.run\"],\"outcome\":\"unavailable\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"Wiederherstellung ausstehend – Grüße ✓\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":42,\"store_id\":\"stor_00000000000000b2\"}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:4e09eb4c9988255f27453a6a4a4b0d57275794c96b378ad0da080e8d266162ca"
+  },
+  {
+   "name": "Unicode NFD reason (same text, other bytes, other hash)",
+   "body": {
+    "outcome": "unavailable",
+    "reason": "Wiederherstellung ausstehend – Grüße ✓",
+    "scope": {
+     "namespace": "lab"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [
+     "grnt_0000000000000001"
+    ],
+    "matched_roles": [
+     "gleitzeit.run"
+    ],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 42
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": null,
+    "at": 1765540800.123456,
+    "decision_hash": "grundwerk:decision:v3:sha256:003db5209dc388f9868c1987d6a13166cfd7525df08a9fe183a49a2db947981a"
+   },
+   "canonical_utf8": "{\"at\":1765540800.123456,\"domain\":\"gleitzeit\",\"matched_grants\":[\"grnt_0000000000000001\"],\"matched_roles\":[\"gleitzeit.run\"],\"outcome\":\"unavailable\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"Wiederherstellung ausstehend – Grüße ✓\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":42,\"store_id\":\"stor_00000000000000b2\"}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:003db5209dc388f9868c1987d6a13166cfd7525df08a9fe183a49a2db947981a"
+  },
+  {
+   "name": "non-BMP key ordering (UTF-16 code units, not code points)",
+   "body": {
+    "outcome": "allowed",
+    "reason": "granted",
+    "scope": {
+     "namespace": "lab"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [
+     "grnt_0000000000000001"
+    ],
+    "matched_roles": [
+     "gleitzeit.run"
+    ],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 42
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": null,
+    "at": 1765540800.123456,
+    "zz_future": {
+     "😀": 1,
+     "｡": 2,
+     "a": 3,
+     "é": 4
+    },
+    "decision_hash": "grundwerk:decision:v3:sha256:55e46d23ca1b703ba5d8d79a61e1c8e7c9301af57c32127b1c841fb495abc963"
+   },
+   "canonical_utf8": "{\"at\":1765540800.123456,\"domain\":\"gleitzeit\",\"matched_grants\":[\"grnt_0000000000000001\"],\"matched_roles\":[\"gleitzeit.run\"],\"outcome\":\"allowed\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"granted\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":42,\"store_id\":\"stor_00000000000000b2\"},\"zz_future\":{\"a\":3,\"é\":4,\"😀\":1,\"｡\":2}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:55e46d23ca1b703ba5d8d79a61e1c8e7c9301af57c32127b1c841fb495abc963"
+  },
+  {
+   "name": "negative zero",
+   "body": {
+    "outcome": "allowed",
+    "reason": "granted",
+    "scope": {
+     "namespace": "lab"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [
+     "grnt_0000000000000001"
+    ],
+    "matched_roles": [
+     "gleitzeit.run"
+    ],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 42
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": null,
+    "at": -0.0,
+    "zz_future": {
+     "z": -0.0
+    },
+    "decision_hash": "grundwerk:decision:v3:sha256:cdc566357c2a90606637b72305a137d5f4ffb3f5a3228c33210ac0b74fce382b"
+   },
+   "canonical_utf8": "{\"at\":0,\"domain\":\"gleitzeit\",\"matched_grants\":[\"grnt_0000000000000001\"],\"matched_roles\":[\"gleitzeit.run\"],\"outcome\":\"allowed\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"granted\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":42,\"store_id\":\"stor_00000000000000b2\"},\"zz_future\":{\"z\":0}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:cdc566357c2a90606637b72305a137d5f4ffb3f5a3228c33210ac0b74fce382b"
+  },
+  {
+   "name": "exponent boundaries",
+   "body": {
+    "outcome": "allowed",
+    "reason": "granted",
+    "scope": {
+     "namespace": "lab"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [
+     "grnt_0000000000000001"
+    ],
+    "matched_roles": [
+     "gleitzeit.run"
+    ],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 42
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": null,
+    "at": 1e+16,
+    "zz_future": {
+     "e20": 1e+20,
+     "e21": 1e+21,
+     "e-6": 1e-06,
+     "e-7": 1e-07,
+     "max": 1.7976931348623157e+308,
+     "min": 5e-324,
+     "third": 0.3333333333333333
+    },
+    "decision_hash": "grundwerk:decision:v3:sha256:374c9b77dde22c3a2b32cb7b7e67f6d85493df21aab380298d12085b74327568"
+   },
+   "canonical_utf8": "{\"at\":10000000000000000,\"domain\":\"gleitzeit\",\"matched_grants\":[\"grnt_0000000000000001\"],\"matched_roles\":[\"gleitzeit.run\"],\"outcome\":\"allowed\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"granted\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":42,\"store_id\":\"stor_00000000000000b2\"},\"zz_future\":{\"e-6\":0.000001,\"e-7\":1e-7,\"e20\":100000000000000000000,\"e21\":1e+21,\"max\":1.7976931348623157e+308,\"min\":5e-324,\"third\":0.3333333333333333}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:374c9b77dde22c3a2b32cb7b7e67f6d85493df21aab380298d12085b74327568"
+  },
+  {
+   "name": "safe integer boundaries",
+   "body": {
+    "outcome": "allowed",
+    "reason": "granted",
+    "scope": {
+     "namespace": "lab"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [
+     "grnt_0000000000000001"
+    ],
+    "matched_roles": [
+     "gleitzeit.run"
+    ],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 9007199254740991
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": null,
+    "at": 1765540800.123456,
+    "zz_future": {
+     "neg": -9007199254740991
+    },
+    "decision_hash": "grundwerk:decision:v3:sha256:1d03febb9c9a2486477b19005e7447413aed54c50ae77a9f0674905a358958f2"
+   },
+   "canonical_utf8": "{\"at\":1765540800.123456,\"domain\":\"gleitzeit\",\"matched_grants\":[\"grnt_0000000000000001\"],\"matched_roles\":[\"gleitzeit.run\"],\"outcome\":\"allowed\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"granted\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":9007199254740991,\"store_id\":\"stor_00000000000000b2\"},\"zz_future\":{\"neg\":-9007199254740991}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:1d03febb9c9a2486477b19005e7447413aed54c50ae77a9f0674905a358958f2"
+  },
+  {
+   "name": "a field this version does not know, nested",
+   "body": {
+    "outcome": "allowed",
+    "reason": "granted",
+    "scope": {
+     "namespace": "lab"
+    },
+    "roles_asked": [
+     "gleitzeit.run"
+    ],
+    "principal": {
+     "authority_id": "auth_00000000000000a1",
+     "id": "prin_0000000000000001",
+     "kind": "human"
+    },
+    "matched_grants": [
+     "grnt_0000000000000001"
+    ],
+    "matched_roles": [
+     "gleitzeit.run"
+    ],
+    "store": {
+     "authority_id": "auth_00000000000000a1",
+     "store_id": "stor_00000000000000b2",
+     "generation": "gen_00000000000000c3",
+     "revision": 42
+    },
+    "domain": "gleitzeit",
+    "policy_version": "1",
+    "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "requester": null,
+    "at": 1765540800.123456,
+    "zz_future": {
+     "b": [
+      2,
+      {
+       "y": true,
+       "x": null
+      }
+     ],
+     "a": "x\n\"\\\u0007"
+    },
+    "decision_hash": "grundwerk:decision:v3:sha256:39b7e11c9dad34b1e5708d0a771b3cedb21c9eacb49b93199c3237e63304b507"
+   },
+   "canonical_utf8": "{\"at\":1765540800.123456,\"domain\":\"gleitzeit\",\"matched_grants\":[\"grnt_0000000000000001\"],\"matched_roles\":[\"gleitzeit.run\"],\"outcome\":\"allowed\",\"policy_digest\":\"sha256:0000000000000000000000000000000000000000000000000000000000000000\",\"policy_version\":\"1\",\"principal\":{\"authority_id\":\"auth_00000000000000a1\",\"id\":\"prin_0000000000000001\",\"kind\":\"human\"},\"reason\":\"granted\",\"requester\":null,\"roles_asked\":[\"gleitzeit.run\"],\"scope\":{\"namespace\":\"lab\"},\"store\":{\"authority_id\":\"auth_00000000000000a1\",\"generation\":\"gen_00000000000000c3\",\"revision\":42,\"store_id\":\"stor_00000000000000b2\"},\"zz_future\":{\"a\":\"x\\n\\\"\\\\\\u0007\",\"b\":[2,{\"x\":null,\"y\":true}]}}",
+   "decision_hash": "grundwerk:decision:v3:sha256:39b7e11c9dad34b1e5708d0a771b3cedb21c9eacb49b93199c3237e63304b507"
+  }
+ ],
+ "invalid": [
+  {
+   "name": "NaN",
+   "json_base64": "eyJvdXRjb21lIjoiYWxsb3dlZCIsImF0IjpOYU59",
+   "rejected_at": "parse"
+  },
+  {
+   "name": "Infinity",
+   "json_base64": "eyJvdXRjb21lIjoiYWxsb3dlZCIsImF0IjpJbmZpbml0eX0=",
+   "rejected_at": "parse"
+  },
+  {
+   "name": "duplicate key",
+   "json_base64": "eyJvdXRjb21lIjoiYWxsb3dlZCIsIm91dGNvbWUiOiJkZW5pZWQiLCJhdCI6MX0=",
+   "rejected_at": "parse"
+  },
+  {
+   "name": "unterminated string",
+   "json_base64": "eyJvdXRjb21lIjoiYWxsb3dlZCwiYXQiOjF9",
+   "rejected_at": "parse"
+  },
+  {
+   "name": "invalid UTF-8",
+   "json_base64": "eyJvdXRjb21lIjoiYWxsb3dlZCIsInJlYXNvbiI6Iv/+IiwiYXQiOjF9",
+   "rejected_at": "parse"
+  },
+  {
+   "name": "integer beyond 2^53-1",
+   "json_base64": "eyJvdXRjb21lIjoiYWxsb3dlZCIsImF0IjoxLCJzdG9yZSI6eyJyZXZpc2lvbiI6OTAwNzE5OTI1NDc0MDk5Mn19",
+   "rejected_at": "canonicalize"
+  },
+  {
+   "name": "lone surrogate",
+   "json_base64": "eyJvdXRjb21lIjoiYWxsb3dlZCIsInJlYXNvbiI6Ilx1ZDgwMCIsImF0IjoxfQ==",
+   "rejected_at": "canonicalize"
+  }
+ ]
+}
