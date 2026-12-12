@@ -1,6 +1,31 @@
 # Changelog
 
-## 0.1.5 - unreleased
+## 0.1.6 - unreleased
+
+A defect fix under the 0.1.x freeze, judged against the same criteria (GW-C1 to GW-C8). **0.1.5 is
+affected; use 0.1.6.**
+
+- **GW-015-GPT-01 (second auditor; reproduced by both auditors): the clients did not check the fields
+  inside a decision's `store`, `principal` and `requester`.** A correctly hashed decision with
+  `store.revision` `"42"` raised a `TypeError` in the revision tracking instead of `Unavailable`; with
+  `true` it was accepted and `True` tracked as a revision; in a 401/403/503 such a decision was kept as
+  evidence. Now each nested object, when present, must be complete and typed: `store` -
+  `authority_id`, `store_id`, `generation` strings, `revision` an integer (not a boolean, not
+  converted); `principal` - `authority_id`, `id`, `kind` strings; `requester` - such a `principal` and
+  `matched_grants` a list of strings. Absent or `null` stays valid where an outcome has none; unknown
+  extra fields stay allowed. A malformed answer is `Unavailable`; malformed evidence becomes the
+  `evidence rejected` placeholder.
+- **Revision tracking sees only validated decisions** and compares only validated integers: a rejected
+  answer neither raises the tracked revision nor signals a rollback.
+- **Other answers:** `whoami` (it identifies someone) is checked fully; `authority()` - the authority's
+  and the caller's identity - fully; administrative answers by their outer type only (documented as not
+  validated field by field); ids the client returns must be strings. Malformed: `Unavailable`, never
+  another exception.
+- **The node agent** parses the controller's answers strictly and checks the token, node id, authority
+  id and session it keeps before writing anything: malformed is an `AgentError`, and nothing is written.
+- Unchanged: the v4 hash contract, the context and nonce bounds, policy evaluation, the store schema.
+
+## 0.1.5 - 2026-12-12
 
 Operation-bound decisions - an integration requirement of Gleitzeit 0.6.0 under the 0.1.x feature
 freeze (criteria GW-C1 to GW-C8; design: docs/decision-context-0.1.5.md). Specification:

@@ -120,7 +120,8 @@ JCS(context sent) == JCS(context in the decision)     and     nonce sent == nonc
 
 The grundwerk client does this for you: every answer must first have a decision's structure (the
 required fields `outcome` - one of the four -, `reason`, `scope`, `roles_asked`, and the known fields
-with their types); v4 hashes are not signatures, so a correctly hashed body is not yet a decision.
+with their types, including inside `store`, `principal` and `requester` - see
+[the client](identity.md#the-client)); v4 hashes are not signatures, so a correctly hashed body is not yet a decision.
 When you pass `context` and/or `nonce`, `decide` accepts an answer only if it carries a valid v4 hash, the canonically equal context and the identical nonce -
 otherwise it raises `Unavailable`, never returning an unbound decision. Evidence attached to errors is
 checked the same way: the decision in a 401/403 (`NotAuthorized.decision`) or a 503

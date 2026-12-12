@@ -43,13 +43,33 @@ def _client(url: str, ca_path: str, token: Optional[str] = None) -> httpx2.Clien
 
 
 def _check(r) -> Dict:
+    """The controller's answer, strictly parsed and an object - a malformed one is an AgentError,
+    never another exception, and nothing of it is written (GW-015-GPT-01, applied to the agent)."""
+    from . import hashing
     if r.status_code >= 400:
         try:
-            msg = r.json().get("error")
+            body = hashing.strict_loads(r.content)
+            msg = body.get("error") if isinstance(body, dict) else None
         except ValueError:
-            msg = r.text[:200]
-        raise AgentError(f"controller answered {r.status_code}: {msg}")
-    return r.json() if r.content else {}
+            msg = None
+        raise AgentError(f"controller answered {r.status_code}: {msg if isinstance(msg, str) else 'no error text'}")
+    if not r.content:
+        return {}
+    try:
+        body = hashing.strict_loads(r.content)
+    except ValueError as e:
+        raise AgentError(f"controller answered malformed JSON ({e})") from None
+    if not isinstance(body, dict):
+        raise AgentError("controller answered something other than an object")
+    return body
+
+
+def _strings(out: Dict, *names: str) -> Dict:
+    """Fields the agent keeps (a token, its node id, the authority's) - strings, checked before any is written."""
+    for n in names:
+        if not isinstance(out.get(n), str) or not out[n]:
+            raise AgentError(f"controller answer: {n} missing or not a string")
+    return out
 
 
 CGROUP = "/sys/fs/cgroup"
@@ -164,8 +184,9 @@ class Agent:
             with open(resources) as f:
                 _write(self._path("resources.json"), f.read(), 0o644)
         with _client(bundle["url"], self._path("ca.pem")) as c:
-            out = _check(c.post("/v1/nodes/enroll", json={"code": bundle["code"], "label": label,
-                                                         "descriptors": self.resources()}))
+            out = _strings(_check(c.post("/v1/nodes/enroll", json={"code": bundle["code"], "label": label,
+                                                                  "descriptors": self.resources()})),
+                           "token", "node", "authority_id")
         _write(self._path("token"), out["token"])
         _write(self._path("node.json"), json.dumps({"url": bundle["url"], "node": out["node"],
                                                     "authority_id": out["authority_id"], "label": label}), 0o644)
@@ -177,7 +198,8 @@ class Agent:
         sent = 0
         with _client(st["url"], self._path("ca.pem"), self.token()) as c:
             _check(c.put("/v1/nodes/self/resources", json={"descriptors": self.resources()}))
-            session = _check(c.post("/v1/nodes/self/session", json={"interval_s": interval_s}))["session"]
+            session = _strings(_check(c.post("/v1/nodes/self/session", json={"interval_s": interval_s})),
+                               "session")["session"]
             seq = 0
             while True:
                 seq += 1
@@ -195,7 +217,7 @@ class Agent:
         pending = self._path("token.new")
         if not os.path.exists(pending):
             with _client(st["url"], self._path("ca.pem"), self.token()) as c:
-                out = _check(c.post("/v1/nodes/self/rotate"))
+                out = _strings(_check(c.post("/v1/nodes/self/rotate")), "token")
             _write(pending, out["token"])
         with open(pending) as f:
             new = f.read().strip()

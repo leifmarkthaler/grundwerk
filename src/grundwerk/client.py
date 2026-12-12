@@ -64,6 +64,48 @@ def _body(r) -> Any:
         raise Unavailable(f"grundwerk: malformed response ({e})") from None
 
 
+def _shaped(value: Any, kind: type, what: str) -> Any:
+    """An administrative answer passed back to the caller: only its outer type is checked here (an
+    object or a list) - not field by field (documented). Malformed: Unavailable, never another error."""
+    if not isinstance(value, kind):
+        raise Unavailable(f"grundwerk: malformed response - {what} not {'an object' if kind is dict else 'a list'}")
+    return value
+
+
+def _field(value: Any, name: str, what: str) -> str:
+    """A string the client returns as an id (a created principal, group, grant; a generation)."""
+    _shaped(value, dict, what)
+    if not isinstance(value.get(name), str):
+        raise Unavailable(f"grundwerk: malformed response - {what}.{name} missing or not a string")
+    return value[name]
+
+
+def _whoami(value: Any) -> Optional[Dict]:
+    """whoami identifies someone - checked fully: {"principal": null or a public principal record}."""
+    _shaped(value, dict, "whoami answer")
+    if "principal" not in value:
+        raise Unavailable("grundwerk: malformed response - whoami answer.principal missing")
+    p = value["principal"]
+    if p is None:
+        return None
+    why = _public_principal_problem(p)
+    if why is not None:
+        raise Unavailable(f"grundwerk: malformed response - {why}")
+    return p
+
+
+def _authority(value: Any) -> Dict:
+    """The authority's identity and the caller's: checked fully; its policies only as an object."""
+    why = _store_problem(value, "authority")
+    if why is None:
+        why = _principal_problem(value.get("principal"), "authority.principal")
+    if why is None and not isinstance(value.get("policies"), dict):
+        why = "authority.policies missing or not an object"
+    if why is not None:
+        raise Unavailable(f"grundwerk: malformed response - {why}")
+    return value
+
+
 def _decision(d: Dict) -> Decision:
     from . import hashing
     out = Decision(**{k: d.get(k) for k in Decision.__dataclass_fields__ if k in d})
@@ -76,6 +118,61 @@ _OUTCOMES = ("allowed", "denied", "unauthenticated", "unavailable")
 
 def _is_str_list(v: Any) -> bool:
     return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _is_int(v: Any) -> bool:
+    """An integer as JSON gives it - never a bool (True is an int in Python), never converted."""
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _fields(obj: Any, name: str, strings=(), integers=()) -> Optional[str]:
+    """Why `obj` is not an object with these fields of these types (None: it is). Fields not named
+    are allowed - a newer server may add some (GW-015-GPT-01)."""
+    if not isinstance(obj, dict):
+        return f"{name} not an object"
+    for f in strings:
+        if not isinstance(obj.get(f), str):
+            return f"{name}.{f} missing or not a string"
+    for f in integers:
+        if not _is_int(obj.get(f)):
+            return f"{name}.{f} missing or not an integer"
+    return None
+
+
+def _principal_problem(p: Any, name: str = "principal") -> Optional[str]:
+    """A principal reference in a decision: {authority_id, id, kind}."""
+    return _fields(p, name, strings=("authority_id", "id", "kind"))
+
+
+def _store_problem(st: Any, name: str = "store") -> Optional[str]:
+    """A store identity: generation is an id (a string), revision the only integer."""
+    return _fields(st, name, strings=("authority_id", "store_id", "generation"), integers=("revision",))
+
+
+def _requester_problem(r: Any) -> Optional[str]:
+    if not isinstance(r, dict):
+        return "requester not an object"
+    why = _principal_problem(r.get("principal"), "requester.principal")
+    if why is not None:
+        return why
+    if not _is_str_list(r.get("matched_grants")):
+        return "requester.matched_grants missing or not a list of strings"
+    return None
+
+
+def _public_principal_problem(p: Any) -> Optional[str]:
+    """A principal's public record (whoami): it identifies someone - every field checked.
+    authority_id is not part of it (0.1.x servers do not send it); when present it is a string."""
+    why = _fields(p, "principal", strings=("id", "kind", "label", "status"))
+    if why is not None:
+        return why
+    if p.get("namespace") is not None and not isinstance(p["namespace"], str):
+        return "principal.namespace not a string"
+    if "created_at" in p and (isinstance(p["created_at"], bool) or not isinstance(p["created_at"], (int, float))):
+        return "principal.created_at not a number"
+    if "authority_id" in p and not isinstance(p["authority_id"], str):
+        return "principal.authority_id not a string"
+    return None
 
 
 def _malformed(d: Any) -> Optional[str]:
@@ -96,9 +193,16 @@ def _malformed(d: Any) -> Optional[str]:
     for name in ("matched_grants", "matched_roles"):
         if name in d and not _is_str_list(d[name]):
             return f"{name} not a list of strings"
-    for name in ("principal", "store", "requester", "context"):
-        if d.get(name) is not None and not isinstance(d[name], dict):
-            return f"{name} not an object"
+    if d.get("context") is not None and not isinstance(d["context"], dict):
+        return "context not an object"
+    # the nested known structures (GW-015-GPT-01): each optional - absent or null where an outcome
+    # has none - but when present, complete and typed
+    for name, problem in (("principal", _principal_problem), ("store", _store_problem),
+                          ("requester", _requester_problem)):
+        if d.get(name) is not None:
+            why = problem(d[name])
+            if why is not None:
+                return why
     for name in ("domain", "policy_version", "policy_digest", "decision_hash", "nonce"):
         if d.get(name) is not None and not isinstance(d[name], str):
             return f"{name} not a string"
@@ -202,17 +306,23 @@ class _Core:
         raise e
 
     def _track(self, d: Decision) -> Decision:
-        st = d.store or {}
-        if not st.get("store_id") or st.get("revision") is None:
+        """Only a validated store identity reaches the comparison: called after _malformed, and checks
+        again itself - a malformed one is Unavailable and leaves the tracked revisions unchanged."""
+        st = d.store
+        if st is None:
             return d
-        key = (st.get("authority_id"), st["store_id"], st.get("generation"))
+        why = _store_problem(st)
+        if why is not None:
+            raise Unavailable(f"grundwerk: malformed response - not a decision ({why})")
+        key = (st["authority_id"], st["store_id"], st["generation"])
+        revision = st["revision"]
         with self._lock:
             highest = self._seen.get(key, -1)
-            if st["revision"] < highest:
-                raise RollbackDetected(f"decision at revision {st['revision']} after {highest} was seen in the same "
-                                       f"generation {st.get('generation')} - the store was rolled back without a new "
+            if revision < highest:
+                raise RollbackDetected(f"decision at revision {revision} after {highest} was seen in the same "
+                                       f"generation {st['generation']} - the store was rolled back without a new "
                                        f"generation; refusing to act on it")
-            self._seen[key] = st["revision"]
+            self._seen[key] = revision
         return d
 
     @staticmethod
@@ -277,42 +387,43 @@ class Client(_Core):
                                       json=self._decision_body(credential, scope, roles, expect)), expect)
 
     def whoami(self, credential: str) -> Optional[Dict]:
-        return self._call("POST", "/v1/whoami", json={"credential": credential})["principal"]
+        return _whoami(self._call("POST", "/v1/whoami", json={"credential": credential}))
 
     # information
     def health(self) -> Dict:
-        return self._call("GET", "/v1/health", auth=False)
+        return _shaped(self._call("GET", "/v1/health", auth=False), dict, "health answer")
 
     def authority(self) -> Dict:
-        return self._call("GET", "/v1/authority")
+        return _authority(_shaped(self._call("GET", "/v1/authority"), dict, "authority"))
 
     # user management
     def principals(self) -> List[Dict]:
-        return self._call("GET", "/v1/principals")
+        return _shaped(self._call("GET", "/v1/principals"), list, "principals")
 
     def principal(self, principal_id: str) -> Dict:
-        return self._call("GET", f"/v1/principals/{principal_id}")
+        return _shaped(self._call("GET", f"/v1/principals/{principal_id}"), dict, "principal")
 
     def create_principal(self, kind: str, label: str, namespace: Optional[str] = None) -> str:
-        return self._call("POST", "/v1/principals", json={"kind": kind, "label": label, "namespace": namespace})["id"]
+        return _field(self._call("POST", "/v1/principals", json={"kind": kind, "label": label, "namespace": namespace}),
+                      "id", "created principal")
 
     def change_principal(self, principal_id: str, label: Optional[str] = None, status: Optional[str] = None) -> Dict:
         body = {k: v for k, v in (("label", label), ("status", status)) if v is not None}
-        return self._call("PATCH", f"/v1/principals/{principal_id}", json=body)
+        return _shaped(self._call("PATCH", f"/v1/principals/{principal_id}", json=body), dict, "principal")
 
     def issue_credential(self, principal_id: str, scope=None, expires_in: Optional[float] = None) -> Dict:
-        return self._call("POST", "/v1/credentials", json={"principal": principal_id,
-                                                           "scope": _scope(scope) if scope else None,
-                                                           "expires_in": expires_in})
+        return _shaped(self._call("POST", "/v1/credentials", json={"principal": principal_id,
+                                                                   "scope": _scope(scope) if scope else None,
+                                                                   "expires_in": expires_in}), dict, "credential")
 
     def revoke_credential(self, credential_id: str, even_if_last: bool = False) -> None:
         self._call("DELETE", f"/v1/credentials/{credential_id}", params={"even_if_last": str(even_if_last).lower()})
 
     def groups(self) -> List[Dict]:
-        return self._call("GET", "/v1/groups")
+        return _shaped(self._call("GET", "/v1/groups"), list, "groups")
 
     def create_group(self, name: str, namespace: Optional[str] = None) -> str:
-        return self._call("POST", "/v1/groups", json={"name": name, "namespace": namespace})["id"]
+        return _field(self._call("POST", "/v1/groups", json={"name": name, "namespace": namespace}), "id", "created group")
 
     def add_member(self, group_id: str, principal_id: str) -> None:
         self._call("POST", f"/v1/groups/{group_id}/members", json={"principal": principal_id})
@@ -321,44 +432,47 @@ class Client(_Core):
         self._call("DELETE", f"/v1/groups/{group_id}/members/{principal_id}")
 
     def grants(self, subject: Optional[str] = None) -> List[Dict]:
-        return self._call("GET", "/v1/grants", params={"subject": subject} if subject else None)
+        return _shaped(self._call("GET", "/v1/grants", params={"subject": subject} if subject else None), list, "grants")
 
     def grant(self, subject: str, role: str, scope=None) -> str:
-        return self._call("POST", "/v1/grants", json={"subject": subject, "role": role, "scope": _scope(scope)})["id"]
+        return _field(self._call("POST", "/v1/grants", json={"subject": subject, "role": role, "scope": _scope(scope)}),
+                      "id", "created grant")
 
     def revoke_grant(self, grant_id: str) -> None:
         self._call("DELETE", f"/v1/grants/{grant_id}")
 
     def register_domain(self, policy: Dict, first_admin: str, decider: Optional[str] = None) -> Dict:
-        return self._call("POST", "/v1/domains", json={"policy": policy, "first_admin": first_admin, "decider": decider})
+        return _shaped(self._call("POST", "/v1/domains", json={"policy": policy, "first_admin": first_admin,
+                                                            "decider": decider}), dict, "domain")
 
     # nodes: administration and discovery
     def create_enrollment(self, label: str, expires_in: float = 900.0, reenroll_node: Optional[str] = None,
                           url: Optional[str] = None) -> Dict:
-        return self._call("POST", "/v1/nodes/enrollments", json={"label": label, "expires_in": expires_in,
-                                                                 "reenroll_node": reenroll_node, "url": url})
+        return _shaped(self._call("POST", "/v1/nodes/enrollments", json={"label": label, "expires_in": expires_in,
+                                                                         "reenroll_node": reenroll_node, "url": url}),
+                       dict, "enrollment")
 
     def nodes(self) -> List[Dict]:
-        return self._call("GET", "/v1/nodes")
+        return _shaped(self._call("GET", "/v1/nodes"), list, "nodes")
 
     def node(self, node_id: str) -> Dict:
-        return self._call("GET", f"/v1/nodes/{node_id}")
+        return _shaped(self._call("GET", f"/v1/nodes/{node_id}"), dict, "node")
 
     def change_node(self, node_id: str, status: str) -> Dict:
-        return self._call("PATCH", f"/v1/nodes/{node_id}", json={"status": status})
+        return _shaped(self._call("PATCH", f"/v1/nodes/{node_id}", json={"status": status}), dict, "node")
 
     def resources(self, kind: Optional[str] = None) -> List[Dict]:
-        return self._call("GET", "/v1/resources", params={"kind": kind} if kind else None)
+        return _shaped(self._call("GET", "/v1/resources", params={"kind": kind} if kind else None), list, "resources")
 
     # infrastructure
     def new_generation(self) -> str:
-        return self._call("POST", "/v1/generation")["generation"]
+        return _field(self._call("POST", "/v1/generation"), "generation", "generation answer")
 
     def export(self) -> Dict:
-        return self._call("GET", "/v1/export")
+        return _shaped(self._call("GET", "/v1/export"), dict, "export")
 
     def log(self, since_revision: int = 0) -> List[Dict]:
-        return self._call("GET", "/v1/log", params={"since_revision": since_revision})
+        return _shaped(self._call("GET", "/v1/log", params={"since_revision": since_revision}), list, "log")
 
 
 class AsyncClient(_Core):
@@ -395,43 +509,43 @@ class AsyncClient(_Core):
                                             json=self._decision_body(credential, scope, roles, expect)), expect)
 
     async def whoami(self, credential: str) -> Optional[Dict]:
-        return (await self._call("POST", "/v1/whoami", json={"credential": credential}))["principal"]
+        return _whoami(await self._call("POST", "/v1/whoami", json={"credential": credential}))
 
     async def health(self) -> Dict:
-        return await self._call("GET", "/v1/health", auth=False)
+        return _shaped(await self._call("GET", "/v1/health", auth=False), dict, "health answer")
 
     async def authority(self) -> Dict:
-        return await self._call("GET", "/v1/authority")
+        return _authority(_shaped(await self._call("GET", "/v1/authority"), dict, "authority"))
 
     async def principals(self) -> List[Dict]:
-        return await self._call("GET", "/v1/principals")
+        return _shaped(await self._call("GET", "/v1/principals"), list, "principals")
 
     async def principal(self, principal_id: str) -> Dict:
-        return await self._call("GET", f"/v1/principals/{principal_id}")
+        return _shaped(await self._call("GET", f"/v1/principals/{principal_id}"), dict, "principal")
 
     async def create_principal(self, kind: str, label: str, namespace: Optional[str] = None) -> str:
-        return (await self._call("POST", "/v1/principals",
-                                 json={"kind": kind, "label": label, "namespace": namespace}))["id"]
+        return _field(await self._call("POST", "/v1/principals",
+                                       json={"kind": kind, "label": label, "namespace": namespace}), "id", "created principal")
 
     async def change_principal(self, principal_id: str, label: Optional[str] = None,
                                status: Optional[str] = None) -> Dict:
         body = {k: v for k, v in (("label", label), ("status", status)) if v is not None}
-        return await self._call("PATCH", f"/v1/principals/{principal_id}", json=body)
+        return _shaped(await self._call("PATCH", f"/v1/principals/{principal_id}", json=body), dict, "principal")
 
     async def issue_credential(self, principal_id: str, scope=None, expires_in: Optional[float] = None) -> Dict:
-        return await self._call("POST", "/v1/credentials", json={"principal": principal_id,
-                                                                 "scope": _scope(scope) if scope else None,
-                                                                 "expires_in": expires_in})
+        return _shaped(await self._call("POST", "/v1/credentials", json={"principal": principal_id,
+                                                                         "scope": _scope(scope) if scope else None,
+                                                                         "expires_in": expires_in}), dict, "credential")
 
     async def revoke_credential(self, credential_id: str, even_if_last: bool = False) -> None:
         await self._call("DELETE", f"/v1/credentials/{credential_id}",
                          params={"even_if_last": str(even_if_last).lower()})
 
     async def groups(self) -> List[Dict]:
-        return await self._call("GET", "/v1/groups")
+        return _shaped(await self._call("GET", "/v1/groups"), list, "groups")
 
     async def create_group(self, name: str, namespace: Optional[str] = None) -> str:
-        return (await self._call("POST", "/v1/groups", json={"name": name, "namespace": namespace}))["id"]
+        return _field(await self._call("POST", "/v1/groups", json={"name": name, "namespace": namespace}), "id", "created group")
 
     async def add_member(self, group_id: str, principal_id: str) -> None:
         await self._call("POST", f"/v1/groups/{group_id}/members", json={"principal": principal_id})
@@ -440,41 +554,43 @@ class AsyncClient(_Core):
         await self._call("DELETE", f"/v1/groups/{group_id}/members/{principal_id}")
 
     async def grants(self, subject: Optional[str] = None) -> List[Dict]:
-        return await self._call("GET", "/v1/grants", params={"subject": subject} if subject else None)
+        return _shaped(await self._call("GET", "/v1/grants", params={"subject": subject} if subject else None), list, "grants")
 
     async def grant(self, subject: str, role: str, scope=None) -> str:
-        return (await self._call("POST", "/v1/grants",
-                                 json={"subject": subject, "role": role, "scope": _scope(scope)}))["id"]
+        return _field(await self._call("POST", "/v1/grants",
+                                       json={"subject": subject, "role": role, "scope": _scope(scope)}), "id", "created grant")
 
     async def revoke_grant(self, grant_id: str) -> None:
         await self._call("DELETE", f"/v1/grants/{grant_id}")
 
     async def register_domain(self, policy: Dict, first_admin: str, decider: Optional[str] = None) -> Dict:
-        return await self._call("POST", "/v1/domains",
-                                json={"policy": policy, "first_admin": first_admin, "decider": decider})
+        return _shaped(await self._call("POST", "/v1/domains",
+                                        json={"policy": policy, "first_admin": first_admin, "decider": decider}),
+                       dict, "domain")
 
     async def create_enrollment(self, label: str, expires_in: float = 900.0, reenroll_node: Optional[str] = None,
                                 url: Optional[str] = None) -> Dict:
-        return await self._call("POST", "/v1/nodes/enrollments", json={"label": label, "expires_in": expires_in,
-                                                                       "reenroll_node": reenroll_node, "url": url})
+        return _shaped(await self._call("POST", "/v1/nodes/enrollments", json={"label": label, "expires_in": expires_in,
+                                                                               "reenroll_node": reenroll_node, "url": url}),
+                       dict, "enrollment")
 
     async def nodes(self) -> List[Dict]:
-        return await self._call("GET", "/v1/nodes")
+        return _shaped(await self._call("GET", "/v1/nodes"), list, "nodes")
 
     async def node(self, node_id: str) -> Dict:
-        return await self._call("GET", f"/v1/nodes/{node_id}")
+        return _shaped(await self._call("GET", f"/v1/nodes/{node_id}"), dict, "node")
 
     async def change_node(self, node_id: str, status: str) -> Dict:
-        return await self._call("PATCH", f"/v1/nodes/{node_id}", json={"status": status})
+        return _shaped(await self._call("PATCH", f"/v1/nodes/{node_id}", json={"status": status}), dict, "node")
 
     async def resources(self, kind: Optional[str] = None) -> List[Dict]:
-        return await self._call("GET", "/v1/resources", params={"kind": kind} if kind else None)
+        return _shaped(await self._call("GET", "/v1/resources", params={"kind": kind} if kind else None), list, "resources")
 
     async def new_generation(self) -> str:
-        return (await self._call("POST", "/v1/generation"))["generation"]
+        return _field(await self._call("POST", "/v1/generation"), "generation", "generation answer")
 
     async def export(self) -> Dict:
-        return await self._call("GET", "/v1/export")
+        return _shaped(await self._call("GET", "/v1/export"), dict, "export")
 
     async def log(self, since_revision: int = 0) -> List[Dict]:
-        return await self._call("GET", "/v1/log", params={"since_revision": since_revision})
+        return _shaped(await self._call("GET", "/v1/log", params={"since_revision": since_revision}), list, "log")

@@ -247,11 +247,30 @@ as the bound decision asked for: a valid v4 hash, the context canonically equal,
 otherwise `Unavailable` (also when the server is older than 0.1.5). Decisions attached to errors are
 checked the same way; one that fails is replaced by a placeholder (`evidence rejected: ...`).
 
+What the client checks in an answer (0.1.6; malformed is always `Unavailable`, never another exception,
+and never reaches the client's state):
+
+- **Decisions** - their structure, including the nested objects when present: `store` with
+  `authority_id`, `store_id`, `generation` (strings) and `revision` (an integer - never a boolean, never
+  converted); `principal` with `authority_id`, `id`, `kind`; `requester` with such a `principal` and
+  `matched_grants` (a list of strings, possibly empty). Each may be absent or `null` where the outcome
+  has none. Fields a newer server adds are allowed, at every level.
+- **`whoami`** - it identifies someone, so fully: `null`, or a principal record with `id`, `kind`,
+  `label`, `status` (strings), `namespace` (a string or `null`), `created_at` (a number).
+- **`authority()`** - the authority's identity (as `store` above) and the caller's `principal`, fully;
+  `policies` as an object.
+- **Administrative answers** (`principals`, `principal`, `groups`, `grants`, `nodes`, `node`, `resources`,
+  `log`, `export`, `health`, `issue_credential`, `change_*`, `create_enrollment`, `register_domain`) are
+  passed back to you as the server sent them: only their outer type (an object or a list) is checked,
+  **not field by field**. The ids the client returns itself (`create_principal`, `create_group`,
+  `grant`, `new_generation`) must be strings.
+
 A unix socket locally, HTTPS remotely (plain `http://` refused; `verify` = the system trust store, a CA
 file or an SSL context - tested with an internal CA: trusted works, unknown is refused). Errors fail
 closed: 401/403 `NotAuthorized` (the decision about the caller), 503 and every connection failure
 `Unavailable`, 400 `ValueError`, 409 `Conflict`; no automatic retries. The client remembers the highest
-revision per (store, generation) and raises `RollbackDetected` for a decision from an older state.
+revision per (store, generation) and raises `RollbackDetected` for a decision from an older state -
+only from validated decisions: a rejected answer leaves what it remembers unchanged.
 
 ## Command line
 
