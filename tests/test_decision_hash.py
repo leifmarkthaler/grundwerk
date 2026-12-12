@@ -251,18 +251,26 @@ MALFORMED = (b'{"outcome":"allowed","outcome":"denied"}', b'{"outcome":"allowed"
 
 
 def test_a_malformed_authority_answer_fails_closed():
-    """Success responses: Unavailable. Refusals and errors: still refusals and errors - a malformed body
-    never turns into a decision, let alone an allowed one."""
+    """A body that cannot be parsed is Unavailable whatever the status (0.1.7, GW-017-GPT-02 - before it,
+    a refusal or error status kept its mapping). A parsed body that is not an object keeps the status's
+    mapping, without a decision. Never a decision, let alone an allowed one."""
     from grundwerk.client import Client, Conflict, _body
     from grundwerk.nodes import NotFound
     from grundwerk.store import Unavailable
-    for content in MALFORMED[:5]:
+    unparseable, parsed = MALFORMED[:5], MALFORMED[5:]
+    for content in unparseable:
         with pytest.raises(Unavailable):
             _body(_R(200, content))
     core = Client.__new__(Client)                     # _raise needs no connection
-    for content in MALFORMED:
-        for status, error in ((401, NotAuthorized), (403, NotAuthorized), (404, NotFound), (409, Conflict),
-                              (400, ValueError), (500, Unavailable), (503, Unavailable)):
+    statuses = ((401, NotAuthorized), (403, NotAuthorized), (404, NotFound), (409, Conflict),
+                (400, ValueError), (500, Unavailable), (503, Unavailable))
+    for content in unparseable:
+        for status, _ in statuses:
+            with pytest.raises(Unavailable) as e:
+                core._raise(_R(status, content))
+            assert getattr(e.value, "decision", None) is None
+    for content in parsed:
+        for status, error in statuses:
             with pytest.raises(error) as e:
                 core._raise(_R(status, content))
             if error is NotAuthorized:

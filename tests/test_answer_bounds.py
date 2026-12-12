@@ -72,13 +72,11 @@ def _invoke(c, kind, call):
 
 
 def _fails_closed(status, call, run):
-    """Unavailable for 200 and 503, NotAuthorized (its type kept) for 401/403 - nothing else."""
-    expected = NotAuthorized if status in (401, 403) else Unavailable
+    """A body that cannot be read is Unavailable whatever the status (GW-017-GPT-02) - nothing else."""
+    expected = Unavailable
     try:
         run()
-    except expected as e:
-        if status in (401, 403):
-            assert e.decision.decision_hash is None and e.decision.received is None
+    except expected:
         return
     except Exception as e:                                          # RecursionError, TypeError, ...
         pytest.fail(f"{type(e).__name__} instead of {expected.__name__}: {str(e)[:120]}")
@@ -119,8 +117,7 @@ def test_defect_oversized_answers_fail_closed(framing, call, status, kind):
             return httpx2.Response(status, content=body)
         return httpx2.Response(status, content=achunks() if kind == "async" else chunks())
     c = _client(handler, kind, max_response_bytes=1024)
-    # an answer cut off at the cap was never read: Unavailable whatever its status (a complete but
-    # malformed 401/403 keeps NotAuthorized, with the placeholder - see _fails_closed)
+    # an answer cut off at the cap was never read: Unavailable whatever its status
     with pytest.raises(Unavailable, match="larger than 1024 bytes"):
         _invoke(c, kind, call)
     if framing == "chunked":
@@ -452,3 +449,67 @@ def _depth(v):
     if isinstance(v, list):
         return 1 + max((_depth(x) for x in v), default=0)
     return 0
+
+
+# ------------------------------------------------------------------ remediation (GW-017-GPT-01, -02)
+
+def _rotation(tmp_path, monkeypatch, answers):
+    """A node with a current token and a pending one; the controller answers `answers` in order."""
+    from grundwerk import agent as agent_mod
+    (tmp_path / "node.json").write_text(json.dumps({"url": "https://c.test", "node": "nod_1"}))
+    (tmp_path / "token").write_text("current")
+    (tmp_path / "token.new").write_text("pending")
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return answers[len(calls) - 1]
+    monkeypatch.setattr(agent_mod, "_client", lambda url, ca, token=None: httpx2.Client(
+        base_url=url, transport=httpx2.MockTransport(handler)))
+    return agent_mod.Agent(str(tmp_path)), calls
+
+
+def test_kept_a_well_formed_expiry_401_then_a_failing_rotation(tmp_path, monkeypatch):
+    """The designed recovery, a control: a readable 401 deletes the pending token and starts over; the
+    new rotation's 503 is an AgentError - the active token unchanged."""
+    from grundwerk.agent import AgentError
+    node, calls = _rotation(tmp_path, monkeypatch, [httpx2.Response(401, json={"error": "expired"}),
+                                                    httpx2.Response(503, json={"error": "down"})])
+    with pytest.raises(AgentError):
+        node.rotate()
+    assert calls == ["/v1/nodes/self/rotate/confirm", "/v1/nodes/self/rotate"]
+    assert (tmp_path / "token").read_text() == "current" and not (tmp_path / "token.new").exists()
+
+
+@pytest.mark.parametrize("content", [b"", b"[1]", b'"expired"'], ids=["empty", "array", "string"])
+def test_defect_a_401_without_an_error_object_changes_nothing(tmp_path, monkeypatch, content):
+    from grundwerk.agent import AgentError
+    node, calls = _rotation(tmp_path, monkeypatch, [httpx2.Response(401, content=content),
+                                                    httpx2.Response(200, json={"token": "replacement"}),
+                                                    httpx2.Response(200, json={"ok": True})])
+    with pytest.raises(AgentError):
+        node.rotate()
+    assert calls == ["/v1/nodes/self/rotate/confirm"]
+    assert (tmp_path / "token").read_text() == "current" and (tmp_path / "token.new").read_text() == "pending"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("status,error", [(400, ValueError), (401, NotAuthorized), (403, NotAuthorized),
+                                          (409, Exception), (422, ValueError), (503, Unavailable)])
+@pytest.mark.parametrize("content", [b"", b"[1]", b'{"error": "x"}'], ids=["no body", "not an object", "no decision"])
+def test_kept_a_readable_error_body_keeps_its_status_mapping(content, status, error, kind):
+    from grundwerk.client import Conflict
+    expected = Conflict if status == 409 else error
+    c = _client(_raw(status, content), kind)
+    with pytest.raises(expected) as caught:
+        _call(c, kind, "principals")
+    if status != 503:
+        assert not isinstance(caught.value, Unavailable)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_kept_a_404_keeps_not_found(kind):
+    from grundwerk.nodes import NotFound
+    for content in (b"", b'{"error": "not found"}'):
+        with pytest.raises(NotFound):
+            _call(_client(_raw(404, content), kind), kind, "node", "nod_1")

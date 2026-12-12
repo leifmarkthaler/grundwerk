@@ -21,7 +21,9 @@
   back (a restore or failover without a new generation) - RollbackDetected, not a decision to act on.
 - **Answers are bounded** (0.1.7): at most `max_response_bytes` (16 MiB by default) are read - reading
   stops once over it - and nested at most MAX_RESPONSE_NESTING (32) deep, checked by a linear scan
-  before any JSON parser runs. Over either: Unavailable, never another exception.
+  before any JSON parser runs. Over either, or a body that cannot be parsed: Unavailable whatever the
+  status - never another exception. Only a body that was read keeps its status's mapping (a 401/403
+  decision that contradicts its status: NotAuthorized with the "evidence rejected" placeholder).
 - The caller's token goes in the Authorization header; a judged credential only in a request body."""
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Union
@@ -71,12 +73,9 @@ def _json(r) -> Any:
     return hashing.bounded_loads(r.content, MAX_RESPONSE_NESTING)
 
 
-def _error_text(r) -> str:
-    try:
-        body = _json(r) if r.content else {}
-        return str(body.get("error", "not found")) if isinstance(body, dict) else "not found"
-    except (ValueError, RecursionError):
-        return "not found"
+def _error_text(body: Any) -> str:
+    """A 404's text from its parsed body (an object with "error"), else "not found"."""
+    return str(body.get("error", "not found")) if isinstance(body, dict) else "not found"
 
 
 def _body(r) -> Any:
@@ -336,15 +335,20 @@ class _Core:
         """`expect`: (context, nonce) of a bound decision request - evidence in the error is checked."""
         if r.status_code < 400:
             return
+        body = None
+        if r.content:
+            # an error body that cannot be read (invalid JSON, too deep; too large never got here) is
+            # no answer: Unavailable whatever the status (GW-017-GPT-02) - the status alone is not
+            # taken as a refusal, a conflict or a "not found"
+            try:
+                body = _json(r)
+            except (ValueError, RecursionError) as e:
+                raise Unavailable(f"grundwerk: unreadable answer to HTTP {r.status_code} ({e})") from None
         if r.status_code == 404:
             from .nodes import NotFound
-            raise NotFound(_error_text(r))
-        try:
-            body = _json(r)
-        except (ValueError, RecursionError):
-            body = None
-        if not isinstance(body, dict):                 # malformed: still a refusal or a failure, never a pass
-            body = {"error": f"HTTP {r.status_code} (malformed response)"}
+            raise NotFound(_error_text(body))
+        if not isinstance(body, dict):                 # no body, or a parsed one that is not an object:
+            body = {"error": f"HTTP {r.status_code}"}  # the status's mapping, without a decision
         msg = body.get("error") or body.get("detail") or f"HTTP {r.status_code}"
         if r.status_code in (401, 403):
             outcome = "unauthenticated" if r.status_code == 401 else "denied"

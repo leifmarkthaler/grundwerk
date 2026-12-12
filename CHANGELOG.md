@@ -10,10 +10,20 @@ bounds, policy evaluation, the store schema and the decisions the server emits a
   `RecursionError` in `decide`, `whoami`, `principals` and in the node agent. Now every answer is read
   within a size cap - 16 MiB by default in the clients (`max_response_bytes`), 1 MiB in the agent;
   reading stops once over it - and nested at most 32 deep, checked by a linear scan before any JSON
-  parser runs, with the parser's depth error caught as a second line of defence. Malformed: `Unavailable`
-  in the clients (`NotAuthorized` keeps its type for a complete 401/403 body, with the placeholder),
-  `AgentError` in the agent, which then writes nothing. The scan is the server's, now shared
-  (`hashing.scan_nesting`, `hashing.bounded_loads`).
+  parser runs, with the parser's depth error caught as a second line of defence. A body that cannot be
+  read is `Unavailable` in the clients **whatever the status**, `AgentError` in the agent, which then
+  writes nothing. The scan is the server's, now shared (`hashing.scan_nesting`, `hashing.bounded_loads`).
+- **GW-017-GPT-01 (second auditor; reproduced by both): the agent acted on a 401 before reading it.**
+  On a pending rotation, a confirmation answered 401 deleted `token.new` and started over before the
+  body was parsed - a truncated or too-deep 401 counted as "pending credential expired". Now every
+  agent answer is bounded and parsed before anything acts on it: an unreadable 401 (invalid JSON,
+  deeper than 32, over 1 MiB, not a JSON object) is an `AgentError` after the first request, `token`
+  and `token.new` unchanged; a readable 401 keeps the designed recovery.
+- **GW-017-GPT-02 (second auditor; reproduced by both): unreadable error bodies became status
+  exceptions** - `NotAuthorized` for 401/403 (bound requests too), `ValueError`, `NotFound`, `Conflict`
+  for 400/404/409/422. Now a body that cannot be parsed is `Unavailable` whatever the status. Unchanged:
+  an error without a body, or a parsed body without a decision, keeps its status's mapping; a parsed
+  decision that contradicts its status is the `evidence rejected` placeholder in the status's exception.
 - **OUT-F2: outcome-specific fields.** A correctly hashed `allowed` decision without principal and
   store was accepted, and revision tracking skipped. Now: `allowed` must carry a principal, a store
   identity and non-empty matched grants and roles; `denied` a principal and a store identity;

@@ -253,10 +253,13 @@ exception, and never reaches the client's state):
 - **Every answer is bounded** before it is parsed: at most `max_response_bytes` (16 MiB by default,
   `Client(..., max_response_bytes=...)`) are read - reading stops once over it - and it is nested at
   most 32 deep, checked by a linear scan before any JSON parser runs (a depth error from the parser is
-  caught as well). Over the size: `Unavailable` whatever the status (the answer was never read whole).
-  A complete but malformed body - too deep, invalid JSON - is `Unavailable` on success and 503, and
-  keeps its type on 401/403 (`NotAuthorized` with the placeholder decision). Real answers are far
-  inside both limits; `export` and `log` of a large authority are the largest.
+  caught as well). A body that cannot be read - over the size, too deep, invalid JSON - is
+  `Unavailable` **whatever the status** (also 401, 403, 400, 404, 409, 422): the status alone is never
+  taken as a refusal, a conflict or a "not found". A body that was read keeps its status's mapping - an
+  error without a body or without a decision as before, a decision that contradicts its status as the
+  placeholder (below). Real answers are far inside both limits; `export` and `log` of a large
+  authority are the largest. The node agent applies the same rule (`AgentError`): it reads every
+  answer - the 401 that ends a pending rotation included - before acting on it.
 
 - **Decisions** - their structure, including the nested objects when present: `store` with
   `authority_id`, `store_id`, `generation` (strings) and `revision` (an integer - never a boolean, never

@@ -260,6 +260,16 @@ class Agent:
             new = f.read().strip()
         with _client(st["url"], self._path("ca.pem"), new) as c:
             r = _request(c, "POST", "/v1/nodes/self/rotate/confirm")
+        if r.status_code == 401:
+            # read before acting on it (GW-017-GPT-01): only a 401 whose body reads within the limits
+            # as a JSON object is the controller's "this credential is not valid" - an unreadable one
+            # is an AgentError, token and token.new untouched
+            try:
+                body = _parse(r.content)
+            except (ValueError, RecursionError) as e:
+                raise AgentError(f"controller answered 401 with an unreadable body ({e}) - nothing changed") from None
+            if not isinstance(body, dict):
+                raise AgentError("controller answered 401 without an error object - nothing changed")
         if r.status_code == 401 and _restart:
             # the pending credential is no longer valid (its grace expired, or a newer rotation
             # replaced it) - it was never confirmed, so the current one still works: start over with
