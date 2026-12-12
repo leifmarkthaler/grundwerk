@@ -662,3 +662,30 @@ def test_defect_the_v4_vectors_agree_with_the_rfc_authors_javascript():
         assert bad.returncode == 1 and json.loads(bad.stdout.strip().splitlines()[-1])["failures"]
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def test_defect_the_running_service_logs_no_context_or_nonce(served, caplog, capfd):
+    """Through uvicorn on the unix socket (the service's own server, access log off): allowed, denied,
+    refused requester, invalid context, malformed body - nothing of the context or nonce in any log
+    record or on stdout/stderr."""
+    import logging
+    import httpx2
+    from grundwerk.client import Client
+    caplog.set_level(logging.DEBUG)
+    sock, w = served
+    with Client(socket=sock, token=w.svc_token) as c:
+        c.decide(w.alice_token, NS, {"test.runner"}, context=CTX, nonce=NONCE)
+        c.decide(w.alice_token, Scope(namespace="ns-b"), {"test.runner"}, context=CTX, nonce=NONCE)
+    with Client(socket=sock, token=w.alice_token) as nosy:
+        with pytest.raises(NotAuthorized):
+            nosy.decide(w.alice_token, NS, {"test.runner"}, context=CTX, nonce=NONCE)
+    raw = httpx2.Client(transport=httpx2.HTTPTransport(uds=sock), base_url="http://grundwerk")
+    h = {"Authorization": f"Bearer {w.svc_token}"}
+    assert raw.post("/v1/decisions", headers=h, json={**_req(w, nonce=NONCE), "context": {"m": MARK, "f": 0.5}}
+                    ).status_code in (400, 422)
+    assert raw.post("/v1/decisions", headers=h, content=b'{"context": {"m": "%s"}, "nonce": "%s"'
+                    % (MARK.encode(), NONCE.encode())).status_code == 400
+    raw.close()
+    out, err = capfd.readouterr()
+    for text in (caplog.text, out, err):
+        assert MARK not in text and NONCE not in text
