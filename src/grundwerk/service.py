@@ -126,7 +126,46 @@ def _group_id(group) -> Optional[int]:
     return grp.getgrnam(group).gr_gid
 
 
-def _start_api(authority, socket_path: str, group=None):
+def _run_uvicorn(app, **config):
+    import uvicorn
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", access_log=False, lifespan="off", **config))
+    thread = threading.Thread(target=server.run, name="grundwerk-http", daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 15
+    while not server.started and thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if not server.started:
+        raise ManagedError(f"an HTTP listener did not start ({config.get('uds') or config.get('host')})")
+    return server, thread
+
+
+def _start_node_listener(authority, data_dir: str, listen: str, hostnames):
+    """The remote TLS listener for node agents (restricted endpoints - server.create_node_app), with a
+    server certificate from the local CA: issued when missing, near expiry or for other hostnames."""
+    from . import tls
+    from .server import create_node_app
+    host, _, port = listen.rpartition(":")
+    if not host or not port.isdigit():
+        raise ManagedError("--listen HOST:PORT")
+    files = tls.server_files(data_dir)
+    names = list(hostnames or [host])
+    renew = not os.path.exists(files["cert"])
+    if not renew:
+        import datetime
+        from cryptography import x509
+        cert = x509.load_pem_x509_certificate(open(files["cert"], "rb").read())
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        present = {str(v) for v in san.get_values_for_type(x509.DNSName)} | \
+            {str(v) for v in san.get_values_for_type(x509.IPAddress)}
+        renew = set(names) != present or \
+            cert.not_valid_after_utc - datetime.datetime.now(datetime.timezone.utc) < datetime.timedelta(days=30)
+    if renew:
+        tls.issue_server_certificate(data_dir, names)
+    return _run_uvicorn(create_node_app(authority), host=host, port=int(port), ssl_certfile=files["cert"],
+                        ssl_keyfile=files["key"])
+
+
+def _start_api(authority, socket_path: str, group=None, ca_path=None):
     """The HTTP API on a unix socket in a thread of this process - None without grundwerk[server].
     Mode 0600 (only Grundwerk's own user); with `group`, 0660 for that group - the way a client
     running as another OS user (Gleitzeit) reaches it, while the data directory stays 0700."""
@@ -137,8 +176,8 @@ def _start_api(authority, socket_path: str, group=None):
         return None
     if os.path.exists(socket_path):
         os.unlink(socket_path)                       # ours: the lock is held, so no other service uses it
-    config = uvicorn.Config(create_app(authority), uds=socket_path, log_level="warning", access_log=False,
-                            lifespan="off")
+    config = uvicorn.Config(create_app(authority, ca_path=ca_path), uds=socket_path, log_level="warning",
+                            access_log=False, lifespan="off")
     server = uvicorn.Server(config)
     old = os.umask(0o077)                            # the socket is created 0600
     try:
@@ -166,7 +205,8 @@ def _start_api(authority, socket_path: str, group=None):
 
 
 def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None, api: bool = True,
-          api_socket: Optional[str] = None, api_group=None) -> None:
+          api_socket: Optional[str] = None, api_group=None, listen: Optional[str] = None,
+          tls_hostnames=None) -> None:
     """Run the service until SIGTERM/SIGINT (or `stop` is set): managed Redis, the authority checked,
     and - with grundwerk[server] - the HTTP API on DIR/api.sock (0600), or on `api_socket` (outside
     the data directory) for `api_group` (0660) when clients run as other OS users. `ready(info)` is called once
@@ -189,12 +229,18 @@ def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None, api
                 if gid is not None:
                     os.chown(parent, -1, gid)
                     os.chmod(parent, 0o750)             # the group may reach the socket, list nothing else of ours
+            node_listener = None
             if api:
                 from .authority import Authority
-                http = _start_api(Authority(store), socket_path, api_group)
+                ca_path = None
+                if listen:
+                    node_listener = _start_node_listener(Authority(store), managed.dir, listen, tls_hostnames)
+                    ca_path = os.path.join(managed.dir, "tls", "ca.pem")
+                http = _start_api(Authority(store), socket_path, api_group, ca_path)
             info = {"instance_id": ids.new_id("generation").replace("gen_", "ins_"), "pid": os.getpid(),
                     "started_at": time.time(), "socket": socket_path if http else None,
-                    "authority_id": store.authority_id, "redis_pid": managed.proc.pid if managed.proc else None}
+                    "authority_id": store.authority_id, "redis_pid": managed.proc.pid if managed.proc else None,
+                    "listen": listen if node_listener else None}
             _write_instance(data_dir, info)
             if threading.current_thread() is threading.main_thread():
                 for sig in (signal.SIGTERM, signal.SIGINT):
@@ -206,9 +252,10 @@ def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None, api
                     raise ManagedError(f"redis-server exited ({managed.proc.returncode}) - stopping; see "
                                        f"{os.path.join(managed.dir, 'redis.log')}")
         finally:
-            if http:
-                http[0].should_exit = True
-                http[1].join(10)
+            for running in (http, locals().get("node_listener")):
+                if running:
+                    running[0].should_exit = True
+                    running[1].join(10)
             managed.stop()
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(data_dir, "instance.json"))

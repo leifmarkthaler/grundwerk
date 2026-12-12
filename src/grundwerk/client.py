@@ -75,6 +75,9 @@ class _Core:
     def _raise(self, r) -> None:
         if r.status_code < 400:
             return
+        if r.status_code == 404:
+            from .nodes import NotFound
+            raise NotFound(r.json().get("error", "not found") if r.content else "not found")
         try:
             body = r.json()
         except ValueError:
@@ -195,6 +198,24 @@ class Client(_Core):
     def register_domain(self, policy: Dict, first_admin: str, decider: Optional[str] = None) -> Dict:
         return self._call("POST", "/v1/domains", json={"policy": policy, "first_admin": first_admin, "decider": decider})
 
+    # nodes: administration and discovery
+    def create_enrollment(self, label: str, expires_in: float = 900.0, reenroll_node: Optional[str] = None,
+                          url: Optional[str] = None) -> Dict:
+        return self._call("POST", "/v1/nodes/enrollments", json={"label": label, "expires_in": expires_in,
+                                                                 "reenroll_node": reenroll_node, "url": url})
+
+    def nodes(self) -> List[Dict]:
+        return self._call("GET", "/v1/nodes")
+
+    def node(self, node_id: str) -> Dict:
+        return self._call("GET", f"/v1/nodes/{node_id}")
+
+    def change_node(self, node_id: str, status: str) -> Dict:
+        return self._call("PATCH", f"/v1/nodes/{node_id}", json={"status": status})
+
+    def resources(self, kind: Optional[str] = None) -> List[Dict]:
+        return self._call("GET", "/v1/resources", params={"kind": kind} if kind else None)
+
     # infrastructure
     def new_generation(self) -> str:
         return self._call("POST", "/v1/generation")["generation"]
@@ -295,6 +316,23 @@ class AsyncClient(_Core):
     async def register_domain(self, policy: Dict, first_admin: str, decider: Optional[str] = None) -> Dict:
         return await self._call("POST", "/v1/domains",
                                 json={"policy": policy, "first_admin": first_admin, "decider": decider})
+
+    async def create_enrollment(self, label: str, expires_in: float = 900.0, reenroll_node: Optional[str] = None,
+                                url: Optional[str] = None) -> Dict:
+        return await self._call("POST", "/v1/nodes/enrollments", json={"label": label, "expires_in": expires_in,
+                                                                       "reenroll_node": reenroll_node, "url": url})
+
+    async def nodes(self) -> List[Dict]:
+        return await self._call("GET", "/v1/nodes")
+
+    async def node(self, node_id: str) -> Dict:
+        return await self._call("GET", f"/v1/nodes/{node_id}")
+
+    async def change_node(self, node_id: str, status: str) -> Dict:
+        return await self._call("PATCH", f"/v1/nodes/{node_id}", json={"status": status})
+
+    async def resources(self, kind: Optional[str] = None) -> List[Dict]:
+        return await self._call("GET", "/v1/resources", params={"kind": kind} if kind else None)
 
     async def new_generation(self) -> str:
         return (await self._call("POST", "/v1/generation"))["generation"]

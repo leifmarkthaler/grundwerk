@@ -124,6 +124,23 @@ Isolation (A7, decision 0006):
   and `compose.isolation.yml`; `tests/test_isolation.py` (GRUNDWERK_ISOLATION=1) proves both
   directions for the native and the containerized profile, and fail-closed behaviour.
 
+Milestone B - the node registry (decision 0012; `docs/nodes.md`):
+
+- Nodes as principals of kind `node`; enrollment codes (single-use under concurrency, refused alike),
+  re-enrollment, typed descriptors without connection strings, node states (retired is final),
+  two-phase rotation, permission-filtered discovery that never reveals sibling resources; new
+  infrastructure roles `grundwerk.node`, `.node.enroll`, `.node.manage`, `grundwerk.discover`.
+- Heartbeat sessions in an ephemeral key space - rising sequences, superseded and expired sessions
+  rejected, rate-limited, freshness from receipt time, authoritative status first; never touching the
+  revision (decisions do not retry under heartbeat load - tested).
+- `serve --listen`: a TLS listener for node agents with a certificate from a dedicated local CA
+  (hostname verified; renewal keeps the CA), only node endpoints, request-size and enrollment limits.
+- The node agent: `grundwerk node enroll | run | rotate`, enrollment bundles
+  (`grundwerk node-enrollment`); client methods for nodes and discovery.
+- Recovery invalidates enrollment codes and inventories nodes for re-enrollment.
+- `cryptography` joins the `[server]` extra (the local CA).
+- Tested end to end: a controller and two node agents in separate processes over real TLS.
+
 Next (server-draft.md 8.7): A4 server API and the two policies
 (`grundwerk.*` infrastructure roles, Pydantic models), A5 atomic provisioning and legacy migration,
 A6 HTTPX client, A7 isolation tests, then the node registry.

@@ -105,15 +105,48 @@ class DomainRegister(Strict):
     decider: Optional[str] = None
 
 
+class EnrollmentCreate(Strict):
+    label: str = Field(min_length=1, max_length=128)
+    expires_in: float = 900.0
+    reenroll_node: Optional[str] = None
+    url: Optional[str] = None             # the controller's https URL - with it, the answer carries a bundle
+
+
+class NodeChange(Strict):
+    status: str
+
+
+class Enroll(Strict):
+    code: str = Field(min_length=1, max_length=256)
+    label: str = Field(min_length=1, max_length=128)
+    descriptors: Optional[List[Dict[str, Any]]] = None
+
+
+class SessionStart(Strict):
+    interval_s: float = 15.0
+
+
+class Heartbeat(Strict):
+    session: str = Field(min_length=1, max_length=64)
+    seq: int
+    values: Dict[str, Any]
+
+
+class Resources(Strict):
+    descriptors: List[Dict[str, Any]]
+
+
 # ---------------------------------------------------------------- the app
 
-def create_app(authority: Authority) -> FastAPI:
-    app = FastAPI(title="Grundwerk", version="1", docs_url=None, redoc_url=None, openapi_url=None)
+def _caller(authorization: Optional[str] = Header(default=None)) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "a credential is required: Authorization: Bearer <token>")
+    return authorization[len("Bearer "):].strip()
 
-    def caller(authorization: Optional[str] = Header(default=None)) -> str:
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(401, "a credential is required: Authorization: Bearer <token>")
-        return authorization[len("Bearer "):].strip()
+
+def _common_handlers(app: FastAPI) -> None:
+    from .nodes import InvalidCode, NotFound
+    from .observations import HeartbeatRejected, RateLimited
 
     @app.exception_handler(NotAuthorized)
     async def _refused(request: Request, e: NotAuthorized):
@@ -133,10 +166,116 @@ def create_app(authority: Authority) -> FastAPI:
     async def _bad_scope(request: Request, e: ScopeError):
         return JSONResponse(status_code=400, content={"error": str(e)})
 
+    @app.exception_handler(InvalidCode)
+    async def _code(request: Request, e: InvalidCode):
+        return JSONResponse(status_code=401, content={"error": "invalid enrollment code"})
+
+    @app.exception_handler(NotFound)
+    async def _absent(request: Request, e: NotFound):
+        return JSONResponse(status_code=404, content={"error": "not found"})
+
+    @app.exception_handler(HeartbeatRejected)
+    async def _beat(request: Request, e: HeartbeatRejected):
+        return JSONResponse(status_code=429 if isinstance(e, RateLimited) else 409,
+                            content={"error": str(e), "kind": type(e).__name__})
+
     @app.exception_handler(ValueError)
     async def _invalid(request: Request, e: ValueError):
         code = 409 if ("exists" in str(e) or "registered" in str(e)) else 400
         return JSONResponse(status_code=code, content={"error": str(e)})
+
+
+def _limit_body(app: FastAPI, max_bytes: int) -> None:
+    """Refuse a request body above `max_bytes` - by its declared length, and while reading it."""
+    @app.middleware("http")
+    async def _size(request: Request, call_next):
+        declared = request.headers.get("content-length")
+        if declared and (not declared.isdigit() or int(declared) > max_bytes):
+            return JSONResponse(status_code=413, content={"error": f"request body above {max_bytes} bytes"})
+        body = await request.body()
+        if len(body) > max_bytes:
+            return JSONResponse(status_code=413, content={"error": f"request body above {max_bytes} bytes"})
+        return await call_next(request)
+
+
+class _Window:
+    """At most `n` events per `seconds` - a small in-process limit (enrollment attempts)."""
+
+    def __init__(self, n: int, seconds: float):
+        import collections
+        import threading
+        import time
+        self.n, self.seconds, self.events = n, seconds, collections.deque()
+        self.lock, self.time = threading.Lock(), time.monotonic
+
+    def allow(self) -> bool:
+        with self.lock:
+            now = self.time()
+            while self.events and now - self.events[0] > self.seconds:
+                self.events.popleft()
+            if len(self.events) >= self.n:
+                return False
+            self.events.append(now)
+            return True
+
+
+def create_node_app(authority: Authority, max_body: int = 64 * 1024, enroll_per_minute: int = 30) -> FastAPI:
+    """The remote TLS listener's app - restricted (decision 0012 amendment 7): health, enrollment and
+    a node's own endpoints only. No administration, no discovery, no decisions, no user management."""
+    from .nodes import Registry
+    from .observations import Observations
+    reg = Registry(authority)
+    obs = Observations(reg)
+    app = FastAPI(title="Grundwerk nodes", version="1", docs_url=None, redoc_url=None, openapi_url=None)
+    _common_handlers(app)
+    _limit_body(app, max_body)
+    attempts = _Window(enroll_per_minute, 60.0)
+
+    @app.get("/v1/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.post("/v1/nodes/enroll", status_code=201)
+    def enroll(body: Enroll):
+        if not attempts.allow():
+            raise HTTPException(429, "too many enrollment attempts - wait a minute")
+        node_id, token = reg.enroll(body.code, body.label, body.descriptors)
+        return {"node": node_id, "authority_id": authority.authority_id, "token": token, "note": "shown once"}
+
+    @app.post("/v1/nodes/self/session", status_code=201)
+    def session(body: SessionStart, token: str = Depends(_caller)):
+        return obs.start_session(token, body.interval_s)
+
+    @app.post("/v1/nodes/self/heartbeat")
+    def heartbeat(body: Heartbeat, token: str = Depends(_caller)):
+        return obs.heartbeat(token, body.session, body.seq, body.values)
+
+    @app.put("/v1/nodes/self/resources")
+    def resources(body: Resources, token: str = Depends(_caller)):
+        return reg.put_resources(token, body.descriptors)
+
+    @app.post("/v1/nodes/self/rotate", status_code=201)
+    def rotate(token: str = Depends(_caller)):
+        cid, new = reg.rotate(token)
+        return {"credential": cid, "token": new, "note": "confirm with the new token"}
+
+    @app.post("/v1/nodes/self/rotate/confirm")
+    def confirm(token: str = Depends(_caller)):
+        return reg.confirm_rotation(token)
+
+    return app
+
+
+def create_app(authority: Authority, ca_path: Optional[str] = None, max_body: int = 1024 * 1024) -> FastAPI:
+    """The local API (the unix socket): everything, each endpoint one Authority/Registry method."""
+    from .nodes import Registry
+    from .observations import Observations
+    reg = Registry(authority)
+    obs = Observations(reg)
+    app = FastAPI(title="Grundwerk", version="1", docs_url=None, redoc_url=None, openapi_url=None)
+    _common_handlers(app)
+    _limit_body(app, max_body)
+    caller = _caller
 
     @app.get("/v1/health")
     def health():
@@ -233,5 +372,34 @@ def create_app(authority: Authority) -> FastAPI:
     @app.get("/v1/log")
     def log(since_revision: int = 0, token: str = Depends(caller)):
         return authority.log(token, since_revision)
+
+    # nodes: administration and discovery (node agents use the TLS listener's app)
+    @app.post("/v1/nodes/enrollments", status_code=201)
+    def create_enrollment(body: EnrollmentCreate, token: str = Depends(caller)):
+        code_id, code = reg.create_enrollment(token, body.label, body.expires_in, body.reenroll_node)
+        out = {"id": code_id, "code": code, "note": "shown once"}
+        if body.url:
+            if not ca_path:
+                raise HTTPException(400, "no TLS listener configured - no CA to put in a bundle")
+            from .tls import enrollment_bundle
+            out["bundle"] = enrollment_bundle(body.url, code, ca_path)
+        return out
+
+    @app.get("/v1/nodes")
+    def nodes(token: str = Depends(caller)):
+        return reg.list_nodes(token, observe=obs.liveness)
+
+    @app.get("/v1/nodes/{node_id}")
+    def node(node_id: str, token: str = Depends(caller)):
+        return reg.get_node(token, node_id, observe=obs.liveness)
+
+    @app.patch("/v1/nodes/{node_id}")
+    def change_node(node_id: str, body: NodeChange, token: str = Depends(caller)):
+        reg.set_status(token, node_id, body.status)
+        return reg.get_node(token, node_id, observe=obs.liveness)
+
+    @app.get("/v1/resources")
+    def resources(kind: Optional[str] = None, token: str = Depends(caller)):
+        return reg.list_resources(token, kind)
 
     return app

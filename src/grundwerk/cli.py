@@ -20,6 +20,9 @@ Where the authority lives - one of:
     grundwerk recover --handover FILE --acknowledge-grants-as-of-backup [--keep-credentials] [--reissue ID]
     grundwerk migrate --backup FILE.tar.gz             to the current schema
     grundwerk doctor                                   reads only; exit 0 ok, 1 warnings, 2 errors
+    grundwerk node-enrollment --url https://ctl:8443 --label h200 --out bundle.json [--reenroll NODE]
+    grundwerk node enroll --bundle bundle.json --data-dir NODEDIR --label h200 [--resources res.json]
+    grundwerk node run --data-dir NODEDIR [--interval 15] [--once]   |   grundwerk node rotate --data-dir NODEDIR
 
 Policies: Grundwerk's own (`grundwerk.admin`, `grundwerk.decide.<domain>`) always; an application's
 (`--policy app.json` at bootstrap: {"domain", "administers", "bootstrap_role", "version"}, every
@@ -96,6 +99,8 @@ def main(argv=None) -> int:
     sv = sub.add_parser("serve")
     sv.add_argument("--api-socket", help="the API socket outside the data directory (default DIR/api.sock, 0600)")
     sv.add_argument("--api-group", help="an OS group that may use the API socket (0660) - e.g. Gleitzeit's user's")
+    sv.add_argument("--listen", help="HOST:PORT - the TLS listener for node agents (restricted endpoints)")
+    sv.add_argument("--tls-hostname", action="append", help="a name nodes connect to (verified); default the host")
     b = sub.add_parser("bootstrap")
     b.add_argument("label")
     b.add_argument("--policy", help="the application's policy as JSON (default: a generic one)")
@@ -132,6 +137,25 @@ def main(argv=None) -> int:
     m = sub.add_parser("migrate")
     m.add_argument("--backup", required=True, help="a new archive: taken and verified before the migration")
     sub.add_parser("doctor")
+    ne = sub.add_parser("node-enrollment", help="an enrollment code in a bundle for a node (0600 file)")
+    ne.add_argument("--url", required=True, help="the controller's https URL nodes connect to")
+    ne.add_argument("--label", required=True)
+    ne.add_argument("--out", required=True)
+    ne.add_argument("--expires-in", type=float, default=900.0)
+    ne.add_argument("--reenroll", help="an existing node id (re-enrollment)")
+    nd = sub.add_parser("node", help="the node agent")
+    nds = nd.add_subparsers(dest="node_cmd", required=True)
+    nde = nds.add_parser("enroll")
+    nde.add_argument("--bundle", required=True)
+    nde.add_argument("--data-dir", dest="node_dir", required=True)
+    nde.add_argument("--label", required=True)
+    nde.add_argument("--resources", help="the local allowlist of descriptors (JSON list)")
+    ndr = nds.add_parser("run")
+    ndr.add_argument("--data-dir", dest="node_dir", required=True)
+    ndr.add_argument("--interval", type=float, default=15.0)
+    ndr.add_argument("--once", action="store_true")
+    ndo = nds.add_parser("rotate")
+    ndo.add_argument("--data-dir", dest="node_dir", required=True)
     a = p.parse_args(argv)
     try:
         return _run(a) or 0
@@ -140,6 +164,12 @@ def main(argv=None) -> int:
     except NotAuthorized as e:
         sys.exit(f"refused: {e}")
     except (SchemaError, ValueError, FileExistsError, recovery.RecoveryError, provision.ProvisionError) as e:
+        sys.exit(str(e))
+    except PermissionError as e:                     # an invalid enrollment code and the like
+        sys.exit(str(e))
+    except RuntimeError as e:                        # the node agent: AgentError
+        if type(e).__name__ != "AgentError":
+            raise
         sys.exit(str(e))
 
 
@@ -155,9 +185,19 @@ def _run(a) -> int:
         if not a.data_dir:
             sys.exit("serve needs --data-dir (managed mode)")
         service.serve(a.data_dir, ready=lambda info: print(json.dumps({"serving": info}), flush=True),
-                      api_socket=a.api_socket, api_group=a.api_group)
+                      api_socket=a.api_socket, api_group=a.api_group, listen=a.listen,
+                      tls_hostnames=a.tls_hostname)
     elif a.cmd == "restore":
         return _restore(a)
+    elif a.cmd == "node":
+        from .agent import Agent
+        agent = Agent(a.node_dir)
+        if a.node_cmd == "enroll":
+            _out(agent.enroll(a.bundle, a.label, a.resources))
+        elif a.node_cmd == "run":
+            _out(agent.run(a.interval, once=a.once))
+        else:
+            _out(agent.rotate())
     elif a.cmd == "backup" and a.backup_cmd == "verify":
         _out(archive.verify(a.file, full=a.full))
     else:
@@ -200,6 +240,20 @@ def _with_store(a, store, data_dir) -> int:
                               keep_credentials=a.keep_credentials, reissue=a.reissue))
         print(f"the replacement credentials are in {a.handover} (0600) - hand them over, then delete it",
               file=sys.stderr)
+    elif a.cmd == "node-enrollment":
+        from .nodes import Registry
+        from . import tls
+        if not data_dir:
+            sys.exit("node-enrollment needs --data-dir (the controller's CA is there)")
+        ca = os.path.join(data_dir, "tls", "ca.pem")
+        if not os.path.exists(ca):
+            sys.exit("no CA yet - start the controller once with serve --listen")
+        code_id, code = Registry(_authority(store)).create_enrollment(_token(), a.label, a.expires_in, a.reenroll)
+        bundle = tls.enrollment_bundle(a.url, code, ca)
+        fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(bundle, f)
+        _out({"enrollment": code_id, "bundle": a.out, "note": "carry it to the node; it is single-use"})
     elif a.cmd == "local-admin":
         _out(recovery.local_admin(store, a.principal, a.handover))
     elif a.cmd == "migrate":
