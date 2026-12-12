@@ -65,9 +65,44 @@ def _body(r) -> Any:
 
 
 def _decision(d: Dict) -> Decision:
+    from . import hashing
     out = Decision(**{k: d.get(k) for k in Decision.__dataclass_fields__ if k in d})
-    out.received = dict(d)          # the whole body - fields this version does not know included
-    return out
+    out.received = hashing.thaw(d)  # the whole body - fields this version does not know included -
+    return out                      # a copy of its own, sharing nothing with the decision
+
+
+def _unbound(d: Any, expect) -> Optional[str]:
+    """Why an answer is not the bound decision asked for (None: it is) - the request carried a
+    context or nonce (I): a valid v4 hash, the context canonically equal (JCS), the nonce identical."""
+    from . import hashing
+    if not isinstance(d, dict):
+        return "no decision"
+    if hashing.decision_hash_version(d.get("decision_hash")) != "v4":
+        return "not a v4 decision"
+    if "context" not in d or "nonce" not in d:
+        return "context or nonce missing"
+    if not hashing.verify_decision(d):
+        return "the decision hash does not verify"
+    import rfc8785
+    context, nonce = expect
+    if rfc8785.dumps(d["context"]) != rfc8785.dumps(context):
+        return "the context is not the one sent"
+    if d["nonce"] != nonce:
+        return "the nonce is not the one sent"
+    return None
+
+
+def _evidence(d: Any, expect, outcome: str) -> Optional[Decision]:
+    """A decision attached to an error: as received when it is valid evidence (for a bound request:
+    bound), otherwise a placeholder that says so - no hash, nothing received - never a lookalike."""
+    if expect is None:
+        return _decision(d) if isinstance(d, dict) else None
+    if d is None:
+        return None
+    why = _unbound(d, expect)
+    if why is None:
+        return _decision(d)
+    return Decision(outcome, f"evidence rejected: {why}", {}, [])
 
 
 def _scope(scope: Optional[Union[Scope, Dict]]) -> Dict:
@@ -98,7 +133,8 @@ class _Core:
     def _headers(self) -> Dict[str, str]:
         return {"Authorization": f"Bearer {self.token}"}
 
-    def _raise(self, r) -> None:
+    def _raise(self, r, expect=None) -> None:
+        """`expect`: (context, nonce) of a bound decision request - evidence in the error is checked."""
         if r.status_code < 400:
             return
         if r.status_code == 404:
@@ -112,13 +148,16 @@ class _Core:
             body = {"error": f"HTTP {r.status_code} (malformed response)"}
         msg = body.get("error") or body.get("detail") or f"HTTP {r.status_code}"
         if r.status_code in (401, 403):
-            raise NotAuthorized(_decision(body["decision"]) if isinstance(body.get("decision"), dict) else
-                                Decision("unauthenticated" if r.status_code == 401 else "denied", str(msg), {}, []))
+            outcome = "unauthenticated" if r.status_code == 401 else "denied"
+            ev = _evidence(body.get("decision"), expect, outcome)
+            raise NotAuthorized(ev if ev is not None else Decision(outcome, str(msg), {}, []))
         if r.status_code == 409:
             raise Conflict(msg)
         if r.status_code in (400, 404, 422):
             raise ValueError(msg)
-        raise Unavailable(f"grundwerk: {msg}")
+        e = Unavailable(f"grundwerk: {msg}")
+        e.decision = _evidence(body.get("decision"), expect, "unavailable")
+        raise e
 
     def _track(self, d: Decision) -> Decision:
         st = d.store or {}
@@ -135,8 +174,29 @@ class _Core:
         return d
 
     @staticmethod
-    def _decision_body(credential: str, scope, roles: Iterable[str]) -> Dict:
-        return {"credential": credential, "scope": _scope(scope), "roles": sorted(set(roles))}
+    def _decision_body(credential: str, scope, roles: Iterable[str], expect=None) -> Dict:
+        body = {"credential": credential, "scope": _scope(scope), "roles": sorted(set(roles))}
+        if expect is not None:                     # only a bound request sends the fields (a 0.1.4 server refuses them)
+            body["context"], body["nonce"] = expect
+        return body
+
+    @staticmethod
+    def _expect(context, nonce):
+        """(context, nonce) checked locally under the v4 rules - a ValueError before anything is sent;
+        None when neither is given (an unbound request, as before 0.1.5)."""
+        from . import hashing
+        if context is None and nonce is None:
+            return None
+        return hashing.check_context(context), hashing.check_nonce(nonce)
+
+    def _bound(self, d: Any, expect) -> Decision:
+        if expect is not None:
+            why = _unbound(d, expect)
+            if why is not None:
+                raise Unavailable(f"grundwerk: the answer is not the bound decision asked for - {why}")
+        if not isinstance(d, dict):
+            raise Unavailable("grundwerk: malformed response (not a decision)")
+        return self._track(_decision(d))
 
 
 class Client(_Core):
@@ -157,18 +217,21 @@ class Client(_Core):
     def __exit__(self, *exc):
         self.close()
 
-    def _call(self, method: str, path: str, auth: bool = True, **kw) -> Any:
+    def _call(self, method: str, path: str, auth: bool = True, expect=None, **kw) -> Any:
         try:
             r = self._http.request(method, path, headers=self._headers() if auth else {}, **kw)
         except httpx2.HTTPError as e:
             raise Unavailable(f"grundwerk unreachable: {type(e).__name__}: {e}") from e
-        self._raise(r)
+        self._raise(r, expect)
         return _body(r)
 
     # decisions
-    def decide(self, credential: str, scope, roles: Iterable[str]) -> Decision:
-        d = _decision(self._call("POST", "/v1/decisions", json=self._decision_body(credential, scope, roles)))
-        return self._track(d)
+    def decide(self, credential: str, scope, roles: Iterable[str], context=None, nonce: Optional[str] = None) -> Decision:
+        """A decision about `credential`. With `context` and/or `nonce` (v4 rules) the answer is accepted
+        only as the bound decision asked for - otherwise Unavailable, never an unbound decision."""
+        expect = self._expect(context, nonce)
+        return self._bound(self._call("POST", "/v1/decisions", expect=expect,
+                                      json=self._decision_body(credential, scope, roles, expect)), expect)
 
     def whoami(self, credential: str) -> Optional[Dict]:
         return self._call("POST", "/v1/whoami", json={"credential": credential})["principal"]
@@ -274,17 +337,19 @@ class AsyncClient(_Core):
     async def __aexit__(self, *exc):
         await self.aclose()
 
-    async def _call(self, method: str, path: str, auth: bool = True, **kw) -> Any:
+    async def _call(self, method: str, path: str, auth: bool = True, expect=None, **kw) -> Any:
         try:
             r = await self._http.request(method, path, headers=self._headers() if auth else {}, **kw)
         except httpx2.HTTPError as e:
             raise Unavailable(f"grundwerk unreachable: {type(e).__name__}: {e}") from e
-        self._raise(r)
+        self._raise(r, expect)
         return _body(r)
 
-    async def decide(self, credential: str, scope, roles: Iterable[str]) -> Decision:
-        d = _decision(await self._call("POST", "/v1/decisions", json=self._decision_body(credential, scope, roles)))
-        return self._track(d)
+    async def decide(self, credential: str, scope, roles: Iterable[str], context=None,
+                     nonce: Optional[str] = None) -> Decision:
+        expect = self._expect(context, nonce)
+        return self._bound(await self._call("POST", "/v1/decisions", expect=expect,
+                                            json=self._decision_body(credential, scope, roles, expect)), expect)
 
     async def whoami(self, credential: str) -> Optional[Dict]:
         return (await self._call("POST", "/v1/whoami", json={"credential": credential}))["principal"]

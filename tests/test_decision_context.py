@@ -518,9 +518,11 @@ def test_defect_the_client_accepts_only_a_bound_answer(world, async_, status):
         def handler(request, payload=payload):
             return httpx2.Response(status, json=payload)
         c = _stub(handler, async_)
-        call = c.decide(world.alice_token, NS, {"test.runner"}, context=CTX, nonce=NONCE)
         try:
-            result = asyncio.run(call) if async_ else call
+            if async_:
+                result = asyncio.run(c.decide(world.alice_token, NS, {"test.runner"}, context=CTX, nonce=NONCE))
+            else:
+                result = c.decide(world.alice_token, NS, {"test.runner"}, context=CTX, nonce=NONCE)
             raised = None
         except (Unavailable, ClientNotAuthorized, NotAuthorized) as e:
             raised = e

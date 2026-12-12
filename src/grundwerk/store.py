@@ -28,6 +28,7 @@ from . import ids
 
 class Unavailable(RuntimeError):
     """The store cannot be read or written - callers fail closed."""
+    decision = None          # the client: an `unavailable` decision the answer carried, when there was one
 
 
 class Missing(Unavailable):
