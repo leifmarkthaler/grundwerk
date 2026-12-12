@@ -1,0 +1,12 @@
+# private working spaces never enter an image
+TODO.md
+decisions/
+audit/
+docs/design/
+# local state
+.venv/
+dist/
+build/
+**/__pycache__/
+**/*.egg-info/
+.git/

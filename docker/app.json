@@ -1,0 +1,1 @@
+{"domain": "app", "administers": {"app.admin": ["app.admin", "app.user"]}, "bootstrap_role": "app.admin", "version": "app/1"}

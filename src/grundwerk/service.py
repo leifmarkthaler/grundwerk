@@ -117,8 +117,19 @@ def init(data_dir: str) -> Dict:
         lock.release()
 
 
-def _start_api(authority, socket_path: str):
-    """The HTTP API on a unix socket (0600) in a thread of this process - None without grundwerk[server]."""
+def _group_id(group) -> Optional[int]:
+    if group is None:
+        return None
+    if isinstance(group, int) or str(group).isdigit():
+        return int(group)
+    import grp
+    return grp.getgrnam(group).gr_gid
+
+
+def _start_api(authority, socket_path: str, group=None):
+    """The HTTP API on a unix socket in a thread of this process - None without grundwerk[server].
+    Mode 0600 (only Grundwerk's own user); with `group`, 0660 for that group - the way a client
+    running as another OS user (Gleitzeit) reaches it, while the data directory stays 0700."""
     try:
         import uvicorn
         from .server import create_app
@@ -140,13 +151,25 @@ def _start_api(authority, socket_path: str):
         os.umask(old)
     if not server.started:
         raise ManagedError("the API did not start")
-    os.chmod(socket_path, 0o600)
+    gid = _group_id(group)
+    if gid is not None:
+        try:
+            os.chown(socket_path, -1, gid)
+        except PermissionError as e:
+            server.should_exit = True
+            raise ManagedError(f"cannot give the API socket to group {group}: Grundwerk's OS user must be a member "
+                               f"of that group (a non-root user can only use its own groups)") from e
+        os.chmod(socket_path, 0o660)
+    else:
+        os.chmod(socket_path, 0o600)
     return server, thread
 
 
-def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None, api: bool = True) -> None:
+def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None, api: bool = True,
+          api_socket: Optional[str] = None, api_group=None) -> None:
     """Run the service until SIGTERM/SIGINT (or `stop` is set): managed Redis, the authority checked,
-    and - with grundwerk[server] - the HTTP API on DIR/api.sock (0600). `ready(info)` is called once
+    and - with grundwerk[server] - the HTTP API on DIR/api.sock (0600), or on `api_socket` (outside
+    the data directory) for `api_group` (0660) when clients run as other OS users. `ready(info)` is called once
     everything is up and instance.json written."""
     lock = Lock(data_dir)
     if not lock.acquire():
@@ -158,10 +181,17 @@ def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None, api
         http = None
         try:
             store = open_store(managed)
-            socket_path = os.path.join(managed.dir, "api.sock")
+            socket_path = api_socket or os.path.join(managed.dir, "api.sock")
+            if api_socket:
+                parent = os.path.dirname(os.path.abspath(api_socket))
+                os.makedirs(parent, mode=0o750, exist_ok=True)
+                gid = _group_id(api_group)
+                if gid is not None:
+                    os.chown(parent, -1, gid)
+                    os.chmod(parent, 0o750)             # the group may reach the socket, list nothing else of ours
             if api:
                 from .authority import Authority
-                http = _start_api(Authority(store), socket_path)
+                http = _start_api(Authority(store), socket_path, api_group)
             info = {"instance_id": ids.new_id("generation").replace("gen_", "ins_"), "pid": os.getpid(),
                     "started_at": time.time(), "socket": socket_path if http else None,
                     "authority_id": store.authority_id, "redis_pid": managed.proc.pid if managed.proc else None}

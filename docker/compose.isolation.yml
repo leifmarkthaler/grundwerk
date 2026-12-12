@@ -1,0 +1,42 @@
+# The containerized profile (decisions 0005, 0006): Grundwerk and Gleitzeit each own their database.
+# - grundwerk: its own redis-server inside its container (managed mode), no network at all; its data
+#   volume mounted only here; the API socket on a volume of its own (gw-api), 0660 for group 1500.
+# - gleitzeit-redis: Gleitzeit's Redis on Gleitzeit's private network only.
+# - gleitzeit: a client container (stand-in for Gleitzeit) on Gleitzeit's network, in group 1500,
+#   with only the API socket volume - no route, no volume, no credential to Grundwerk's Redis.
+# Used by tests/test_isolation.py (GRUNDWERK_ISOLATION=1); an example of the profile, not a product.
+services:
+  grundwerk:
+    image: grundwerk-isolation:test
+    user: "1001:1001"
+    group_add: ["1500"]
+    network_mode: none
+    volumes:
+      - gw-data:/var/lib/grundwerk
+      - gw-api:/run/grundwerk
+    command: >
+      sh -c "[ -f /var/lib/grundwerk/data/authority.json ] ||
+             { grundwerk --data-dir /var/lib/grundwerk/data init &&
+               grundwerk --data-dir /var/lib/grundwerk/data provision --handover /var/lib/grundwerk/handover.json --policy /opt/app.json; };
+             exec grundwerk --data-dir /var/lib/grundwerk/data serve --api-socket /run/grundwerk/api.sock --api-group 1500"
+    labels: [grundwerk.test=1]
+  gleitzeit-redis:
+    image: redis:7-alpine
+    command: redis-server --requirepass gleitzeit-secret
+    networks: [gz-db]
+    labels: [grundwerk.test=1]
+  gleitzeit:
+    image: grundwerk-isolation:test
+    user: "1002:1002"
+    group_add: ["1500"]
+    networks: [gz-db]
+    volumes:
+      - gw-api:/run/grundwerk
+    command: sleep infinity
+    labels: [grundwerk.test=1]
+volumes:
+  gw-data:
+  gw-api:
+networks:
+  gz-db:
+    internal: true

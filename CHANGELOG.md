@@ -115,6 +115,15 @@ The client (A6):
   detection (a decision from an older revision of the same generation raises `RollbackDetected`).
   Tested against the real API, including TLS with a temporary CA.
 
+Isolation (A7, decision 0006):
+
+- `serve --api-socket PATH --api-group GROUP`: the API socket outside the data directory, 0660 for a
+  group (clients as other OS users); a clear error when Grundwerk's user is not in that group (found
+  by the native-profile test: the service died on chown).
+- `docker/`: an image (`.dockerignore` keeps the private working spaces out), the native-profile script
+  and `compose.isolation.yml`; `tests/test_isolation.py` (GRUNDWERK_ISOLATION=1) proves both
+  directions for the native and the containerized profile, and fail-closed behaviour.
+
 Next (server-draft.md 8.7): A4 server API and the two policies
 (`grundwerk.*` infrastructure roles, Pydantic models), A5 atomic provisioning and legacy migration,
 A6 HTTPX client, A7 isolation tests, then the node registry.

@@ -93,7 +93,9 @@ def main(argv=None) -> int:
     p.add_argument("--authority", default=os.environ.get("GRUNDWERK_AUTHORITY"))
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
-    sub.add_parser("serve")
+    sv = sub.add_parser("serve")
+    sv.add_argument("--api-socket", help="the API socket outside the data directory (default DIR/api.sock, 0600)")
+    sv.add_argument("--api-group", help="an OS group that may use the API socket (0660) - e.g. Gleitzeit's user's")
     b = sub.add_parser("bootstrap")
     b.add_argument("label")
     b.add_argument("--policy", help="the application's policy as JSON (default: a generic one)")
@@ -152,7 +154,8 @@ def _run(a) -> int:
     elif a.cmd == "serve":
         if not a.data_dir:
             sys.exit("serve needs --data-dir (managed mode)")
-        service.serve(a.data_dir, ready=lambda info: print(json.dumps({"serving": info}), flush=True))
+        service.serve(a.data_dir, ready=lambda info: print(json.dumps({"serving": info}), flush=True),
+                      api_socket=a.api_socket, api_group=a.api_group)
     elif a.cmd == "restore":
         return _restore(a)
     elif a.cmd == "backup" and a.backup_cmd == "verify":

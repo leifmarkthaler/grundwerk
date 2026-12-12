@@ -166,6 +166,21 @@ migration, never a silent widening.
   lower one.
 - A hash identifies a version of a record - not who wrote it, nor that it is current.
 
+## Deployment profiles - each application owns its database
+
+| Profile | Isolation | How |
+|---|---|---|
+| Local development | by construction: one OS user, nothing handed over | `grundwerk serve --data-dir DIR` - the API socket in DIR, 0600 |
+| Native isolated | the operating system: separate OS users | Grundwerk as its own user (its data directory 0700); `serve --api-socket /run/grundwerk/api.sock --api-group grundwerk-clients` - the socket 0660 for that group, Gleitzeit's user in it. **Grundwerk's user must be a member of the group too** (a non-root user can only give files to its own groups). |
+| Containerized | users, networks, volumes | `docker/compose.isolation.yml`: Grundwerk with its Redis inside its container and no network at all; Gleitzeit's Redis on Gleitzeit's private network; only the API socket shared, on a volume of its own |
+
+Tested in Docker (`GRUNDWERK_ISOLATION=1 pytest tests/test_isolation.py`; the image build needs the
+network, so these tests are not part of the offline suite): Gleitzeit's user or container cannot list
+Grundwerk's data, read its Redis password, connect to its Redis (socket refused, no TCP port, not even
+resolvable), and Grundwerk's cannot reach Gleitzeit's Redis or files - while decisions over the API
+work, keep working with Gleitzeit's Redis stopped, and fail closed (`Unavailable`) with Grundwerk
+stopped. The same OS user for both (local development) is a boundary by construction only.
+
 ## Provisioning for an application
 
 `grundwerk provision --handover FILE --policy app.json [--legacy-token-file F] [--owner ID]` - an
