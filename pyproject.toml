@@ -17,12 +17,12 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 
-# Core: Redis is Grundwerk's store (decision 0007), httpx its client, pydantic its models (0009).
+# Core: Redis is Grundwerk's store (decision 0007), httpx2 its client, pydantic its models (0009).
 # redis-server itself is not a Python package - it is the one runtime dependency outside Python
 # (decision 0008), found on the PATH by the managed mode.
 dependencies = [
     "redis>=5",
-    "httpx>=0.24",
+    "httpx2>=2.18,<3",                 # pydantic/httpx2 (decision 0009) - the client's HTTP, unix socket and TLS
     "pydantic>=2",
 ]
 

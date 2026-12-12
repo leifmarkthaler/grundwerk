@@ -117,9 +117,37 @@ def init(data_dir: str) -> Dict:
         lock.release()
 
 
-def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None) -> None:
-    """Run the service until SIGTERM/SIGINT (or `stop` is set). `ready(info)` is called once the
-    authority is open and instance.json written."""
+def _start_api(authority, socket_path: str):
+    """The HTTP API on a unix socket (0600) in a thread of this process - None without grundwerk[server]."""
+    try:
+        import uvicorn
+        from .server import create_app
+    except ImportError:
+        return None
+    if os.path.exists(socket_path):
+        os.unlink(socket_path)                       # ours: the lock is held, so no other service uses it
+    config = uvicorn.Config(create_app(authority), uds=socket_path, log_level="warning", access_log=False,
+                            lifespan="off")
+    server = uvicorn.Server(config)
+    old = os.umask(0o077)                            # the socket is created 0600
+    try:
+        thread = threading.Thread(target=server.run, name="grundwerk-api", daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 15
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    finally:
+        os.umask(old)
+    if not server.started:
+        raise ManagedError("the API did not start")
+    os.chmod(socket_path, 0o600)
+    return server, thread
+
+
+def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None, api: bool = True) -> None:
+    """Run the service until SIGTERM/SIGINT (or `stop` is set): managed Redis, the authority checked,
+    and - with grundwerk[server] - the HTTP API on DIR/api.sock (0600). `ready(info)` is called once
+    everything is up and instance.json written."""
     lock = Lock(data_dir)
     if not lock.acquire():
         raise Busy(f"another Grundwerk serves {data_dir} (instance {(instance(data_dir) or {}).get('instance_id')})")
@@ -127,11 +155,16 @@ def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None) -> 
     stop = stop or threading.Event()
     try:
         managed.start()
+        http = None
         try:
             store = open_store(managed)
+            socket_path = os.path.join(managed.dir, "api.sock")
+            if api:
+                from .authority import Authority
+                http = _start_api(Authority(store), socket_path)
             info = {"instance_id": ids.new_id("generation").replace("gen_", "ins_"), "pid": os.getpid(),
-                    "started_at": time.time(), "socket": None, "authority_id": store.authority_id,
-                    "redis_pid": managed.proc.pid if managed.proc else None}
+                    "started_at": time.time(), "socket": socket_path if http else None,
+                    "authority_id": store.authority_id, "redis_pid": managed.proc.pid if managed.proc else None}
             _write_instance(data_dir, info)
             if threading.current_thread() is threading.main_thread():
                 for sig in (signal.SIGTERM, signal.SIGINT):
@@ -143,6 +176,9 @@ def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None) -> 
                     raise ManagedError(f"redis-server exited ({managed.proc.returncode}) - stopping; see "
                                        f"{os.path.join(managed.dir, 'redis.log')}")
         finally:
+            if http:
+                http[0].should_exit = True
+                http[1].join(10)
             managed.stop()
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(data_dir, "instance.json"))

@@ -791,6 +791,83 @@ class Authority:
             return hashing.digest("grundwerk:principal:v1", {"authority_id": self.authority_id, **self._public(q)})
         return self._reader(actor, read)
 
+    # ------------------------------------------------------------ listing, filtered by what the reader administers
+
+    def _visible(self, txn, p, can, record: Dict) -> bool:
+        """A principal or group is visible to its administrators (any domain) and a principal to itself."""
+        return record.get("id") == p["id"] or can.administer(self._home(record))
+
+    def _grant_visible(self, txn, p, can, g: Dict) -> bool:
+        subject = txn.get("principals", g["subject"]) or txn.get("groups", g["subject"]) or {}
+        own = g["subject"] == p["id"] or g["subject"] in txn.members(f"member_of:{p['id']}")
+        return own or (self._visible(txn, p, can, subject) and can.administer(Scope.from_dict(g["scope"])))
+
+    @staticmethod
+    def _credential_public(c: Dict) -> Dict:
+        return {k: v for k, v in c.items() if k != "verifier"}
+
+    def authority_info(self, actor: str) -> Dict:
+        """The authority's identity, schema and registered policies - for any authenticated principal."""
+        def read(txn, p, can, refuse):
+            meta = txn.meta()
+            return {**self._store_identity(txn), "schema": meta.get("schema"),
+                    "policies": {d: {"version": pol.version, "digest": pol.digest}
+                                 for d, pol in sorted(self._policies(txn).items())},
+                    "principal": {"authority_id": self.authority_id, "id": p["id"], "kind": p["kind"]}}
+        return self._reader(actor, read)
+
+    def list_principals(self, actor: str) -> List[Dict]:
+        def read(txn, p, can, refuse):
+            return sorted((self._public(q) for q in txn.all("principals").values()
+                           if self._visible(txn, p, can, q)), key=lambda x: x["id"])
+        return self._reader(actor, read)
+
+    def get_principal(self, actor: str, principal_id: str) -> Dict:
+        """A principal with its groups, its grants and its credentials' metadata - as far as visible."""
+        def read(txn, p, can, refuse):
+            q = txn.get("principals", principal_id)
+            if not q or not self._visible(txn, p, can, q):
+                refuse("no such principal visible to you")
+            groups = sorted(txn.members(f"member_of:{principal_id}"))
+            return {**self._public(q),
+                    "groups": [g for g in groups if self._visible(txn, p, can, txn.get("groups", g) or {})],
+                    "grants": sorted((g for g in (txn.get("grants", x) for x in txn.members(f"grants_of:{principal_id}"))
+                                      if g and self._grant_visible(txn, p, can, g)), key=lambda x: x["id"]),
+                    "credentials": sorted((self._credential_public(c) for c in
+                                           (txn.get("credentials", x) for x in txn.members(f"credentials_of:{principal_id}"))
+                                           if c), key=lambda x: x["id"])}
+        return self._reader(actor, read)
+
+    def list_groups(self, actor: str) -> List[Dict]:
+        def read(txn, p, can, refuse):
+            return sorted(({**g, "members": sorted(txn.members(f"members:{gid}"))}
+                           for gid, g in txn.all("groups").items() if self._visible(txn, p, can, g)),
+                          key=lambda x: x["id"])
+        return self._reader(actor, read)
+
+    def list_grants(self, actor: str, subject: Optional[str] = None) -> List[Dict]:
+        def read(txn, p, can, refuse):
+            grants = txn.all("grants").values()
+            return sorted((g for g in grants if (subject is None or g["subject"] == subject)
+                           and self._grant_visible(txn, p, can, g)), key=lambda x: x["id"])
+        return self._reader(actor, read)
+
+    def whoami_for(self, requester: str, credential: str) -> Optional[Dict]:
+        """The public record behind someone's credential - for a service holding any decider role on
+        the installation (what "logged in as" needs); None when the credential does not authenticate."""
+        def tx(txn):
+            self._held(txn)
+            rcred, rp, why = self._authenticate(txn, requester)
+            if not rp:
+                raise NotAuthorized(self._seal(Decision("unauthenticated", why, {}, [], at=self.clock(),
+                                                        store=self._store_identity(txn))))
+            if not any(g["role"].startswith(f"{INFRA}.decide.") and g["usable_scope"] == INSTALLATION
+                       for g in self._usable(txn, rcred, rp)):
+                self._refuser(txn, rp)("only a decider service may look up someone else's credential")
+            _, p, _ = self._authenticate(txn, credential)
+            return self._public(p) if p else None
+        return self.store.run(tx)
+
     def export(self, actor: str) -> Dict:
         """Everything except secrets (no verifiers, no tokens) - infrastructure administrators only."""
         def read(txn, p, can, refuse):

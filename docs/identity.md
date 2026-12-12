@@ -166,6 +166,27 @@ migration, never a silent widening.
   lower one.
 - A hash identifies a version of a record - not who wrote it, nor that it is current.
 
+## The API
+
+`grundwerk serve` (with `grundwerk[server]`) offers the authority over HTTP on `DIR/api.sock` (a
+unix socket, 0600) - every endpoint one `Authority` method, the same checks as the library and the
+command line. The caller authenticates with its own credential (`Authorization: Bearer`); a
+credential being judged travels only in a request body; neither appears in a URL or a log (access
+logging is off).
+
+- `POST /v1/decisions` - `decide_for`: an application's service asks about a user's credential. 200
+  with the decision (also when the user is unauthenticated - that is an answer); 403 for a requester
+  without `grundwerk.decide.<domain>`, with nothing about the user.
+- `POST /v1/whoami` - for decider services: whose credential is this.
+- User management: `GET/POST /v1/principals`, `GET/PATCH /v1/principals/{id}`, `POST/DELETE
+  /v1/credentials`, `GET/POST /v1/groups`, `POST/DELETE /v1/groups/{id}/members`, `GET/POST/DELETE
+  /v1/grants`, `POST /v1/domains` - listings filtered to what the caller administers (and itself).
+- `GET /v1/authority`, `GET /v1/export`, `GET /v1/log`, `POST /v1/generation`, `GET /v1/health` (only
+  `{"status": "ok"}`).
+
+401 unauthenticated, 403 refused (with the decision about the caller), 400 invalid, 409 conflict, 503
+unavailable, migrating or awaiting recovery.
+
 ## Command line
 
 `grundwerk init | serve | bootstrap | check | export | new-generation | backup | restore | recover |

@@ -89,6 +89,16 @@ Two policies, one engine (A4 part 1, decision 0011):
   grants, a second domain, last-administrator protection, oracle isolation (both protections'
   tests fail with the protection removed).
 
+The HTTP API (A4 part 2):
+
+- `grundwerk serve` offers the API on `DIR/api.sock` (0600; with `grundwerk[server]`): decisions for
+  application services (`decide_for`, no oracle), `whoami` for deciders, user management with
+  permission-filtered listing (principals, groups, grants, credential metadata), domain registration,
+  export, log, generation, health. Pydantic request models (unknown fields refused); every endpoint
+  one Authority method.
+- httpx2 replaces httpx (decision 0009 amended): Starlette and FastAPI deprecate httpx in their test
+  client; same API, unix sockets work, the OS certificate store for internal CAs.
+
 Next (server-draft.md 8.7): A4 server API and the two policies
 (`grundwerk.*` infrastructure roles, Pydantic models), A5 atomic provisioning and legacy migration,
 A6 HTTPX client, A7 isolation tests, then the node registry.

@@ -85,3 +85,33 @@ def test_a_data_directory_with_a_lost_store_does_not_start(base):
     with pytest.raises(Missing):
         service.serve(d)
     assert service.instance(d) is None and os.path.exists(os.path.join(d, "authority.json"))   # nothing re-initialized
+
+
+def test_serve_offers_the_api_on_a_private_socket(base, capsys):
+    pytest.importorskip("fastapi")
+    import httpx2 as httpx
+    d = os.path.join(base, "d")
+    service.init(d)
+    token = json.loads(run(capsys, "--data-dir", d, "bootstrap", "root")[1])["token"]
+    stop, ready, errors = threading.Event(), threading.Event(), []
+
+    def serve():
+        try:
+            service.serve(d, ready=lambda info: ready.set(), stop=stop)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+    t = threading.Thread(target=serve)
+    t.start()
+    try:
+        assert ready.wait(30), errors
+        sock = service.instance(d)["socket"]
+        assert oct(os.stat(sock).st_mode & 0o777) == "0o600"
+        with httpx.Client(transport=httpx.HTTPTransport(uds=sock), base_url="http://grundwerk") as c:
+            assert c.get("/v1/health").json() == {"status": "ok"}
+            info = c.get("/v1/authority", headers={"Authorization": f"Bearer {token}"}).json()
+            assert info["policies"] == {"grundwerk": info["policies"]["grundwerk"]}        # infrastructure-only
+            assert c.get("/v1/authority").status_code == 401
+    finally:
+        stop.set()
+        t.join(30)
+    assert not errors and not os.path.exists(os.path.join(d, "instance.json"))
