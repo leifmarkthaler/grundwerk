@@ -58,7 +58,8 @@ def auth(make_store):
 
 # In CI (GRUNDWERK_CI=1) a skipped test is a failure - except the Docker isolation tests, which run in
 # their own job: a missing Redis or redis-server must not pass as "skipped" (decision 0014).
-_ALLOWED_SKIPS = ("isolation tests",)
+_ALLOWED_SKIPS = ("isolation tests",
+                  "not older than the test server")    # needs an older local redis-server - by design
 
 
 def pytest_sessionfinish(session, exitstatus):

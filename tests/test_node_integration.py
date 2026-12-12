@@ -107,6 +107,7 @@ def test_tls_trust_and_hostname_are_verified(controller):
     from grundwerk import tls
     ca = os.path.join(c["dir"], "tls", "ca.pem")
     ctx = ssl.create_default_context(cafile=ca)
+    ctx.verify_flags |= ssl.VERIFY_X509_STRICT | ssl.VERIFY_X509_PARTIAL_CHAIN   # Python 3.13's defaults, on any version
     with httpx2.Client(verify=ctx) as h:
         assert h.get(f"{c['url']}/v1/health").json() == {"status": "ok"}
         with pytest.raises(httpx2.ConnectError):                        # not a name in the certificate

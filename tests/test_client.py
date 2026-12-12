@@ -115,10 +115,17 @@ def test_remote_https_validates_the_server_certificate(auth, tmp_path):
     from grundwerk.server import create_app
     ca_key, ca, key, csr, crt, ext = (str(tmp_path / n) for n in ("ca.key", "ca.pem", "srv.key", "srv.csr", "srv.pem", "ext.cnf"))
     run = lambda *a: subprocess.run(a, check=True, capture_output=True)            # noqa: E731
-    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca, "-days", "1",
+    # a CA as a hospital PKI would issue it - with the extensions strict verification (Python 3.13) needs
+    open(ext + ".ca", "w").write("basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+                                 "subjectKeyIdentifier=hash\n")
+    run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", csr + ".ca",
         "-subj", "/CN=test hospital CA")
+    run("openssl", "x509", "-req", "-in", csr + ".ca", "-signkey", ca_key, "-out", ca, "-days", "1",
+        "-extfile", ext + ".ca")
     run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr, "-subj", "/CN=localhost")
-    open(ext, "w").write("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+    open(ext, "w").write("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n"
+                         "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+                         "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
     run("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial", "-out", crt,
         "-days", "1", "-extfile", ext)
     with socket.socket() as s:

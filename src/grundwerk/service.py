@@ -157,7 +157,12 @@ def _start_node_listener(authority, data_dir: str, listen: str, hostnames):
         san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
         present = {str(v) for v in san.get_values_for_type(x509.DNSName)} | \
             {str(v) for v in san.get_values_for_type(x509.IPAddress)}
-        renew = set(names) != present or \
+        try:                                 # issued before strict-verification support: reissue
+            cert.extensions.get_extension_for_class(x509.AuthorityKeyIdentifier)
+            strict_ok = True
+        except x509.ExtensionNotFound:
+            strict_ok = False
+        renew = set(names) != present or not strict_ok or \
             cert.not_valid_after_utc - datetime.datetime.now(datetime.timezone.utc) < datetime.timedelta(days=30)
     if renew:
         tls.issue_server_certificate(data_dir, names)
