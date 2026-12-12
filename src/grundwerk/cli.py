@@ -1,34 +1,41 @@
-"""grundwerk - a minimal administration command line for an authority in Grundwerk's Redis.
+"""grundwerk - administration of a Grundwerk authority.
 
-    grundwerk init                                   # a new authority (prints its id)
-    grundwerk bootstrap "Leif" [--policy policy.json]   # the first administrator (prints the token once)
-    grundwerk check --namespace research --role runner  # may GRUNDWERK_TOKEN act as runner there?
-    grundwerk export                                 # everything but secrets, as JSON (administrators)
-    grundwerk new-generation                         # after restoring a backup, before it serves
-    grundwerk backup FILE                            # one authority's keys, consistent, verified
-    grundwerk restore FILE [--replace]               # then: new-generation
-    grundwerk migrate --backup FILE                  # to the current schema (backup taken and verified first)
+Where the authority lives - one of:
+  --data-dir DIR    managed mode (GRUNDWERK_DATA_DIR): Grundwerk's own Redis in DIR. Commands use the
+                    running service's Redis, or start it for the command when no service runs.
+  --redis URL       external mode (GRUNDWERK_REDIS): an operator-run Redis, Grundwerk's alone;
+                    --authority ID (GRUNDWERK_AUTHORITY) when it holds several authorities.
 
-Where: --redis (or GRUNDWERK_REDIS, default redis://127.0.0.1:6379/0) - Grundwerk's own Redis,
-never Gleitzeit's; --authority (or GRUNDWERK_AUTHORITY) - optional when the Redis holds exactly
-one authority.
+    grundwerk --data-dir DIR init                      a new authority in a new data directory
+    grundwerk --data-dir DIR serve                     run the service (until SIGTERM / Ctrl-C)
+    grundwerk bootstrap "Leif" [--policy policy.json]  the first administrator (token shown once)
+    grundwerk check --namespace research --role runner may GRUNDWERK_TOKEN act as runner there?
+    grundwerk export | new-generation                  installation administrators
+    grundwerk backup --output FILE.tar.gz              a verified backup archive (0600)
+    grundwerk backup verify FILE.tar.gz [--full]       checksums, or a real test restore
+    grundwerk restore --input FILE.tar.gz [--replace]  restored authorities serve nothing until:
+    grundwerk recover --handover FILE --acknowledge-grants-as-of-backup [--keep-credentials] [--reissue ID]
+    grundwerk migrate --backup FILE.tar.gz             to the current schema
+    grundwerk doctor                                   reads only; exit 0 ok, 1 warnings, 2 errors
 
-The policy (which roles administer what) belongs to the application and is bound to the store
-at bootstrap: every later command uses the store's own policy. `bootstrap --policy policy.json`
-sets it ({"administers": {role: [grantable roles]}, "bootstrap_role": ..., "version": ...});
-without, a generic one (`admin` administers everything, `ns-admin` grants `runner`/`viewer`).
-Tokens are read from GRUNDWERK_TOKEN, never from arguments (they would land in shell history).
-Backups: `backup` (one authority, any Redis) or Redis's own snapshots; after any restore,
-`new-generation` before the authority serves."""
+The policy is bound to the store at bootstrap (`--policy`, else a generic one: `admin`
+administers everything, `ns-admin` grants `runner`/`viewer`); later commands use the store's.
+Tokens come from GRUNDWERK_TOKEN, never from arguments (they would land in shell history).
+`recover` asks for no token: it is authenticated by access to the store itself (the data
+directory, or the Redis credentials) - a restored store may hold tokens revoked since the backup."""
 import argparse
+import contextlib
 import json
 import os
 import sys
+import time
 
-from .authority import Authority, Policy
+from . import archive, doctor, recovery, service
+from .authority import Authority, NotAuthorized, Policy
+from .managed import ManagedError, ManagedRedis
+from .migrations import SchemaError
 from .scope import Scope
 from .store import RedisStore, Unavailable
-from .migrations import SchemaError
 from . import ids
 
 GENERIC = Policy(administers={"admin": {"admin", "ns-admin", "runner", "viewer"}, "ns-admin": {"runner", "viewer"}},
@@ -36,22 +43,21 @@ GENERIC = Policy(administers={"admin": {"admin", "ns-admin", "runner", "viewer"}
 
 
 def _client(url: str):
-    try:
-        import redis
-    except ImportError:
-        sys.exit("pip install 'grundwerk[redis]'")
+    import redis
     return redis.Redis.from_url(url, socket_timeout=10)
 
 
 def _authorities(client) -> list:
-    out = []
-    for key in client.scan_iter("{gw:auth_*}:meta"):
-        k = key.decode() if isinstance(key, bytes) else key
-        out.append(k[len("{gw:"):k.index("}")])
-    return sorted(out)
+    return sorted(k.decode()[len("{gw:"):k.decode().index("}")] for k in client.scan_iter("{gw:auth_*}:meta"))
 
 
-def _open(a, policy: Policy = None, for_migration: bool = False) -> Authority:
+@contextlib.contextmanager
+def _store(a):
+    """(store, data_dir) of the addressed authority."""
+    if a.data_dir:
+        with service.local(a.data_dir) as (_, store):
+            yield store, a.data_dir
+        return
     client = _client(a.redis)
     aid = a.authority
     if not aid:
@@ -60,9 +66,12 @@ def _open(a, policy: Policy = None, for_migration: bool = False) -> Authority:
             sys.exit(f"{len(found)} authorities in {a.redis} - name one with --authority" if found
                      else f"no authority in {a.redis} - grundwerk init")
         aid = found[0]
-    raw = client.hget("{gw:" + aid + "}:meta", "policy")
-    bound = Policy.from_dict(json.loads(raw)) if raw else None
-    return Authority(RedisStore(client, aid), bound or policy or GENERIC, for_migration=for_migration)
+    yield RedisStore(client, aid), None
+
+
+def _authority(store, policy=None, for_migration=False) -> Authority:
+    raw = store.run(lambda t: t.meta()).get("policy")
+    return Authority(store, Policy.from_dict(raw) if raw else (policy or GENERIC), for_migration=for_migration)
 
 
 def _token() -> str:
@@ -72,12 +81,18 @@ def _token() -> str:
     return t
 
 
+def _out(obj) -> None:
+    print(json.dumps(obj, indent=1))
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="grundwerk", description=__doc__.split("\n\n")[0])
+    p.add_argument("--data-dir", default=os.environ.get("GRUNDWERK_DATA_DIR"))
     p.add_argument("--redis", default=os.environ.get("GRUNDWERK_REDIS", "redis://127.0.0.1:6379/0"))
     p.add_argument("--authority", default=os.environ.get("GRUNDWERK_AUTHORITY"))
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("init")
+    sub.add_parser("serve")
     b = sub.add_parser("bootstrap")
     b.add_argument("label")
     b.add_argument("--policy", help="the application's policy as JSON (default: a generic one)")
@@ -87,45 +102,123 @@ def main(argv=None) -> int:
     c.add_argument("--role", action="append", required=True)
     sub.add_parser("export")
     sub.add_parser("new-generation")
-    sub.add_parser("backup").add_argument("file")
+    bk = sub.add_parser("backup")
+    bk.add_argument("--output")
+    bks = bk.add_subparsers(dest="backup_cmd")
+    v = bks.add_parser("verify")
+    v.add_argument("file")
+    v.add_argument("--full", action="store_true", help="a real test restore into a throwaway redis-server")
     r = sub.add_parser("restore")
-    r.add_argument("file")
-    r.add_argument("--replace", action="store_true", help="overwrite the authority if it exists here")
+    r.add_argument("--input", required=True)
+    r.add_argument("--replace", action="store_true")
+    rc = sub.add_parser("recover")
+    rc.add_argument("--handover", required=True, help="a new file (0600): the replacement credentials")
+    rc.add_argument("--acknowledge-grants-as-of-backup", action="store_true")
+    rc.add_argument("--keep-credentials", action="store_true", help="explicit, logged exception: no rotation")
+    rc.add_argument("--reissue", action="append", help="principal ids (default: the bootstrap administrator)")
     m = sub.add_parser("migrate")
-    m.add_argument("--backup", required=True, help="a new file: the backup taken (and verified) before the migration")
+    m.add_argument("--backup", required=True, help="a new archive: taken and verified before the migration")
+    sub.add_parser("doctor")
     a = p.parse_args(argv)
     try:
-        if a.cmd == "init":
+        return _run(a) or 0
+    except (Unavailable, ManagedError) as e:
+        sys.exit(f"unavailable: {e}")
+    except NotAuthorized as e:
+        sys.exit(f"refused: {e}")
+    except (SchemaError, ValueError, FileExistsError, recovery.RecoveryError) as e:
+        sys.exit(str(e))
+
+
+def _run(a) -> int:
+    if a.cmd == "init":
+        if a.data_dir:
+            _out(service.init(a.data_dir))
+        else:
             aid = a.authority or ids.new_id("authority")
             RedisStore(_client(a.redis), aid, create=True)
             print(aid)
-        elif a.cmd == "bootstrap":
-            policy = Policy.from_dict(json.load(open(a.policy))) if a.policy else None
-            pid, token = _open(a, policy).bootstrap(a.label)
-            print(json.dumps({"principal": pid, "token": token, "note": "shown once - store it now"}, indent=1))
-        elif a.cmd == "check":
-            d = _open(a).check(_token(), Scope(namespace=a.namespace, node=a.node, kind=a.kind, id=a.id), a.role)
-            print(json.dumps(d.to_dict(), indent=1))
-            return 0 if d.allowed else 1
-        elif a.cmd == "export":
-            print(json.dumps(_open(a).export(_token()), indent=1))
-        elif a.cmd == "new-generation":
-            print(_open(a).new_generation(_token()))
-        elif a.cmd == "backup":
-            auth = _open(a)
-            auth.export(_token())                         # an installation administrator's act
-            summary = auth.store.backup_to(a.file)
-            auth.store.verify_backup(a.file)
-            print(json.dumps({**summary, "verified": True}, indent=1))
-        elif a.cmd == "restore":
-            aid = RedisStore.restore_from(_client(a.redis), a.file, replace=a.replace)
-            print(f"restored {aid} - now: grundwerk --authority {aid} new-generation (before it serves)")
-        elif a.cmd == "migrate":
-            print(json.dumps(_open(a, for_migration=True).migrate(_token(), a.backup), indent=1))
-    except Unavailable as e:
-        sys.exit(f"unavailable: {e}")
-    except (SchemaError, ValueError, FileExistsError) as e:
-        sys.exit(str(e))
+    elif a.cmd == "serve":
+        if not a.data_dir:
+            sys.exit("serve needs --data-dir (managed mode)")
+        service.serve(a.data_dir, ready=lambda info: print(json.dumps({"serving": info}), flush=True))
+    elif a.cmd == "restore":
+        return _restore(a)
+    elif a.cmd == "backup" and a.backup_cmd == "verify":
+        _out(archive.verify(a.file, full=a.full))
+    else:
+        with _store(a) as (store, data_dir):
+            return _with_store(a, store, data_dir)
+    return 0
+
+
+def _with_store(a, store, data_dir) -> int:
+    if a.cmd == "bootstrap":
+        policy = Policy.from_dict(json.load(open(a.policy))) if a.policy else None
+        pid, token = _authority(store, policy).bootstrap(a.label)
+        _out({"principal": pid, "token": token, "note": "shown once - store it now"})
+    elif a.cmd == "check":
+        d = _authority(store).check(_token(), Scope(namespace=a.namespace, node=a.node, kind=a.kind, id=a.id), a.role)
+        _out(d.to_dict())
+        return 0 if d.allowed else 1
+    elif a.cmd == "export":
+        _out(_authority(store).export(_token()))
+    elif a.cmd == "new-generation":
+        print(_authority(store).new_generation(_token()))
+    elif a.cmd == "backup":
+        if not a.output:
+            sys.exit("backup --output FILE.tar.gz, or backup verify FILE")
+        _authority(store).export(_token())                     # an installation administrator's act
+        summary = archive.create(store, a.output)
+        checked = archive.verify_best(store, a.output)
+        if data_dir:
+            _record_backup(data_dir, a.output, checked["level"])
+        _out({**summary, "verified": checked["level"],
+              "note": "contains credential verifiers and the whole identity state - store it protected"})
+    elif a.cmd == "recover":
+        _out(recovery.recover(store, a.handover, acknowledge_grants=a.acknowledge_grants_as_of_backup,
+                              keep_credentials=a.keep_credentials, reissue=a.reissue))
+        print(f"the replacement credentials are in {a.handover} (0600) - hand them over, then delete it",
+              file=sys.stderr)
+    elif a.cmd == "migrate":
+        _out(_authority(store, for_migration=True).migrate(_token(), a.backup))
+    elif a.cmd == "doctor":
+        findings = doctor.examine(store.client, store.authority_id, data_dir)
+        _out(findings)
+        return doctor.severity(findings)
+    return 0
+
+
+def _record_backup(data_dir: str, path: str, level: str) -> None:
+    target = os.path.join(data_dir, "backups.json")
+    fd = os.open(target + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"last": {"path": os.path.abspath(path), "created_at": time.time(), "level": level}}, f)
+    os.replace(target + ".tmp", target)
+
+
+def _restore(a) -> int:
+    if not a.data_dir:
+        _out(archive.restore(_client(a.redis), a.input, replace=a.replace))
+        return 0
+    managed, lock = ManagedRedis(a.data_dir), service.Lock(a.data_dir)
+    if not lock.acquire():
+        sys.exit(f"{a.data_dir} is in use - stop the service before restoring")
+    try:
+        manifest = archive.verify(a.input)
+        recorded = managed.recorded_authority()
+        if recorded and recorded["authority_id"] != manifest["authority_id"]:
+            sys.exit(f"{a.data_dir} holds authority {recorded['authority_id']}, the archive {manifest['authority_id']}")
+        with managed:
+            result = archive.restore(managed.client(), a.input, replace=a.replace)
+            meta = RedisStore(managed.client(), result["authority_id"]).run(lambda t: t.meta())
+        if not recorded:
+            managed.record_authority(meta)
+        _out(result)
+        print("restored - it serves nothing until: grundwerk --data-dir ... recover --handover FILE "
+              "--acknowledge-grants-as-of-backup", file=sys.stderr)
+    finally:
+        lock.release()
     return 0
 
 

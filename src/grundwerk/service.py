@@ -1,0 +1,150 @@
+"""The Grundwerk service's process side (A3): one data directory, one service.
+
+    serve(data_dir)            lock, managed Redis, the authority checked, instance.json, run until
+                               SIGTERM/SIGINT (A4 adds the API to this process)
+    local(data_dir)            a context for commands: the running service's Redis, or - when no
+                               service runs - the managed Redis started for the command, under the lock
+
+The lock (`DIR/serve.lock`, an exclusive flock held for the process's life) makes a second service
+or a command racing a starting service fail instead of sharing the data. `instance.json` names the
+running instance (random id, pid, start time, socket) - what a provisioner checks before it ever
+signals a process (docs/design/server-draft.md 8.3). Nothing here deletes or re-initializes data."""
+import contextlib
+import fcntl
+import json
+import os
+import signal
+import threading
+import time
+from typing import Dict, Iterator, Optional, Tuple
+
+from . import ids
+from .managed import ManagedError, ManagedRedis
+from .store import RedisStore
+
+
+class Busy(ManagedError):
+    """Another process holds this data directory."""
+
+
+class Lock:
+    def __init__(self, data_dir: str):
+        self.path = os.path.join(data_dir, "serve.lock")
+        self.fd: Optional[int] = None
+
+    def acquire(self) -> bool:
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        self.fd = fd
+        return True
+
+    def release(self) -> None:
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+            self.fd = None
+
+
+def instance(data_dir: str) -> Optional[Dict]:
+    try:
+        with open(os.path.join(data_dir, "instance.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def _write_instance(data_dir: str, info: Dict) -> None:
+    path = os.path.join(data_dir, "instance.json")
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(info, f)
+    os.replace(path + ".tmp", path)
+
+
+def open_store(managed: ManagedRedis) -> RedisStore:
+    """The authority recorded in the data directory, opened - or why it cannot be."""
+    rec = managed.recorded_authority()
+    if not rec:
+        raise ManagedError(f"no authority in {managed.dir} - grundwerk init --data-dir {managed.dir}")
+    store = RedisStore(managed.client(), rec["authority_id"])          # Missing if Redis lost its data
+    meta = store.run(lambda t: t.meta())
+    if meta["store_id"] != rec["store_id"]:
+        raise ManagedError(f"the store in Redis ({meta['store_id']}) is not the one recorded in authority.json "
+                           f"({rec['store_id']}) - nothing was changed; restore the right backup")
+    return store
+
+
+@contextlib.contextmanager
+def local(data_dir: str) -> Iterator[Tuple[ManagedRedis, RedisStore]]:
+    """Redis and the store for a command: the running service's, or started for the command."""
+    managed = ManagedRedis(data_dir)
+    lock = Lock(data_dir)
+    if not lock.acquire():                        # a service runs: use its Redis, start nothing
+        if not instance(data_dir):
+            raise Busy(f"{data_dir} is locked but no instance is recorded - a service is starting; retry")
+        yield managed, open_store(managed)
+        return
+    try:
+        managed.start()
+        try:
+            yield managed, open_store(managed)
+        finally:
+            managed.stop()
+    finally:
+        lock.release()
+
+
+def init(data_dir: str) -> Dict:
+    """A new authority in a new data directory (refused if the directory already holds one)."""
+    managed = ManagedRedis(data_dir)
+    lock = Lock(data_dir)
+    if not lock.acquire():
+        raise Busy(f"{data_dir} is in use")
+    try:
+        if managed.recorded_authority():
+            raise ManagedError(f"{data_dir} already holds an authority")
+        with managed:
+            store = RedisStore(managed.client(), ids.new_id("authority"), create=True)
+            meta = store.run(lambda t: t.meta())
+            managed.record_authority(meta)
+        return {"authority_id": meta["authority_id"], "data_dir": managed.dir}
+    finally:
+        lock.release()
+
+
+def serve(data_dir: str, ready=None, stop: Optional[threading.Event] = None) -> None:
+    """Run the service until SIGTERM/SIGINT (or `stop` is set). `ready(info)` is called once the
+    authority is open and instance.json written."""
+    lock = Lock(data_dir)
+    if not lock.acquire():
+        raise Busy(f"another Grundwerk serves {data_dir} (instance {(instance(data_dir) or {}).get('instance_id')})")
+    managed = ManagedRedis(data_dir)
+    stop = stop or threading.Event()
+    try:
+        managed.start()
+        try:
+            store = open_store(managed)
+            info = {"instance_id": ids.new_id("generation").replace("gen_", "ins_"), "pid": os.getpid(),
+                    "started_at": time.time(), "socket": None, "authority_id": store.authority_id,
+                    "redis_pid": managed.proc.pid if managed.proc else None}
+            _write_instance(data_dir, info)
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    signal.signal(sig, lambda *_: stop.set())
+            if ready:
+                ready(info)
+            while not stop.wait(0.5):
+                if managed.proc and managed.proc.poll() is not None:
+                    raise ManagedError(f"redis-server exited ({managed.proc.returncode}) - stopping; see "
+                                       f"{os.path.join(managed.dir, 'redis.log')}")
+        finally:
+            managed.stop()
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(os.path.join(data_dir, "instance.json"))
+    finally:
+        lock.release()

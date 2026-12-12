@@ -55,6 +55,22 @@ Schema versions and migrations (A2, docs/design/server-draft.md 4 and 8.5):
 - Logical backup of one authority (`backup_to`, `verify_backup`, `restore_from`; `grundwerk backup`,
   `restore`): consistent, 0600, digest-checked, verified key by key, works on any Redis.
 
-Next (server-draft.md 8.7): A3 private Redis lifecycle, A4 server API and the two policies
+Persistence, lifecycle, backup and recovery (A3, decision 0010):
+
+- **Managed Redis**: `grundwerk --data-dir DIR init` / `serve` - Grundwerk's own redis-server as a
+  child, private (0700, generated password, unix socket, no TCP), AOF with `appendfsync always`,
+  `noeviction`. One service per data directory (lock); `instance.json`; commands use the running
+  service or start Redis themselves. Opening never creates: a lost dataset fails the start.
+- **Archives**: one format (manifest + per-authority payload), 0600, atomic; verification levels
+  checksum / full (real restore into a throwaway redis-server) / live; explicit Redis version
+  compatibility (a newer source refused by an older server - tested).
+- **Restore and recovery**: a restored authority serves nothing until `recover` - local trust, every
+  credential rotated by default, a 0600 handover file, a new generation, grants acknowledged as of the
+  backup; crash-safe and resumable; `--keep-credentials` the logged exception. Tested with a credential
+  and a grant revoked after the backup.
+- Migrations take an archive (full, else live verification). `grundwerk doctor`.
+- Core dependencies: redis, httpx, pydantic; `[server]`: fastapi, uvicorn.
+
+Next (server-draft.md 8.7): A4 server API and the two policies
 (`grundwerk.*` infrastructure roles, Pydantic models), A5 atomic provisioning and legacy migration,
 A6 HTTPX client, A7 isolation tests, then the node registry.

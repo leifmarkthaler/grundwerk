@@ -49,19 +49,25 @@ def test_later_commands_use_the_policy_bound_at_bootstrap(cli, monkeypatch, tmp_
     assert code == 0 and json.loads(out)["policy_version"] == "app/1"     # not the generic policy
 
 
-def test_backup_restore_and_migrate_commands(cli, monkeypatch, tmp_path):
-    from conftest import redis_client, drop
+def test_backup_restore_recover_and_migrate_commands_external(cli, monkeypatch, tmp_path):
+    from conftest import drop, redis_client
     aid = cli("init")[1].strip()
     cli.made.append(aid)
     monkeypatch.setenv("GRUNDWERK_AUTHORITY", aid)
     token = json.loads(cli("bootstrap", "root")[1])["token"]
     monkeypatch.setenv("GRUNDWERK_TOKEN", token)
-    out = json.loads(cli("backup", str(tmp_path / "b.json"))[1])
-    assert out["verified"] and out["authority_id"] == aid
-    assert json.loads(cli("migrate", "--backup", str(tmp_path / "m.json"))[1]) == {"migrated": False, "schema": 1}
+    out = json.loads(cli("backup", "--output", str(tmp_path / "b.tar.gz"))[1])
+    assert out["verified"] in ("full", "live") and out["authority_id"] == aid
+    assert json.loads(cli("backup", "verify", str(tmp_path / "b.tar.gz"))[1])["level"] == "checksum"
+    assert json.loads(cli("migrate", "--backup", str(tmp_path / "m.tar.gz"))[1]) == {"migrated": False, "schema": 1}
     other = REDIS_URL.rsplit("/", 1)[0] + "/14"
     try:
-        assert "new-generation" in cli("--redis", other, "restore", str(tmp_path / "b.json"))[1]
-        assert cli("--redis", other, "new-generation")[1].startswith("gen_")
+        assert json.loads(cli("--redis", other, "restore", "--input", str(tmp_path / "b.tar.gz"))[1])["recovery_required"]
+        result = json.loads(cli("--redis", other, "recover", "--handover", str(tmp_path / "h.json"),
+                                "--acknowledge-grants-as-of-backup")[1])
+        assert result["revoked"] >= 1
+        new = json.load(open(tmp_path / "h.json"))["credentials"][0]["token"]
+        monkeypatch.setenv("GRUNDWERK_TOKEN", new)
+        assert cli("--redis", other, "check", "--namespace", "x", "--role", "admin")[0] == 0
     finally:
         drop(redis_client(db=14), aid)

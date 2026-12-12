@@ -71,20 +71,45 @@ to the store at bootstrap by its digest. An authority refuses to open the store 
 and the command line always uses the store's own - changing what roles may grant is a deliberate
 migration, never a silent widening.
 
-## Backups and migrations
+## Running it: managed or external Redis
 
-- **Backup of one authority** (`RedisStore.backup_to`, `grundwerk backup FILE`): every key, read in
-  one consistent state, into a new 0600 file with a SHA-256 over its content, verified key by key
-  against the store. It works on any Redis, also one Grundwerk does not run. The payloads are Redis
-  DUMP format: restore into the same or a newer Redis. `grundwerk restore FILE` refuses to overwrite
-  an existing authority unless `--replace`; afterwards `new-generation` before it serves.
-- **Schema versions**: a store records its schema; Grundwerk refuses a newer one ("upgrade Grundwerk")
-  and an older one ("run grundwerk migrate").
-- **Migrations** (`grundwerk migrate --backup FILE`, installation administrators): the store is held
-  first - every other write refuses until the migration has finished, decisions continue - then a
-  backup is taken and verified, then the steps run, one transaction each, the schema version and the
-  progress written with each step. An interrupted migration keeps the store held and resumes where
-  it stopped (no second backup). Every step is tested on a store of the version before it.
+- **Managed** (`grundwerk --data-dir DIR init`, then `serve`): Grundwerk runs its own `redis-server`
+  as a child - DIR is 0700, the Redis password generated (0600), a unix socket and no TCP port,
+  `appendonly yes`, `appendfsync always`, `noeviction`, a memory limit. `authority.json` records which
+  authority lives there; a start whose Redis lacks it (or holds another) fails - nothing is ever
+  re-initialized, deleted or overwritten because a start failed. One service per data directory (an
+  exclusive lock); `instance.json` names the running instance (id, pid, start time). Commands given
+  `--data-dir` use the running service's Redis, or start it for themselves under the lock.
+  `redis-server` on the PATH is the one runtime dependency outside Python.
+- **External** (`--redis URL`): an operator-run Redis, Grundwerk's alone (its own instance or ACL
+  user); `doctor` shows what it can see of the persistence settings.
+
+## Backups, restore, recovery, migrations
+
+- **Archives** (`grundwerk backup --output FILE.tar.gz`) - the one Grundwerk backup format, for both
+  modes: a manifest (authority, store, generation, revision, schema, policy and digest, the source
+  Redis version and the oldest it restores into, member checksums) and the per-authority payload;
+  0600, created under a temporary name and renamed. Store archives as protected as the identity store:
+  they contain credential verifiers and the whole identity state.
+- **Verification** names its level: `checksum` (members and digests), `full` (`--full`: a real restore
+  into a throwaway `redis-server` and the authority opened there - needs a `redis-server` at least as
+  new as the source), `live` (the archive compared key by key with a held store - used by migrations
+  when full is not possible).
+- **Restore** (`grundwerk restore --input FILE`) writes the keys and a `recovery_required` mark in one
+  transaction. A restored authority serves nothing - every decision unavailable, every write refused -
+  until **recovery** (`grundwerk recover --handover FILE --acknowledge-grants-as-of-backup`):
+  authenticated by access to the store itself (no token: the backup may hold tokens revoked since),
+  it revokes **every credential** of the restored store, issues replacement credentials (the bootstrap
+  administrator's by default, `--reissue ID` for others) into a 0600 handover file, sets a new
+  generation, and logs it with the backup's revision. Crash-safe and resumable (the handover file is
+  written before the credentials exist and reused by a rerun). Grants and memberships come back as of
+  the backup - acknowledged, not reconciled. `--keep-credentials` skips the rotation: an explicit,
+  logged exception for a controlled move.
+- **Schema versions and migrations** (`grundwerk migrate --backup FILE.tar.gz`): other schemas are
+  refused on open; a migration holds the store (other writes refused, decisions continue), takes an
+  archive and verifies it (full, else live), then runs its steps one transaction each - resumable.
+- **`grundwerk doctor`**: data directory permissions, Redis reachability and persistence settings,
+  AOF status, schema, migration and recovery state, the last backup's age. Reads only; exit 0 / 1 / 2.
 
 ## What is not guaranteed
 
@@ -106,14 +131,15 @@ migration, never a silent widening.
   to about a second of acknowledged writes can be lost on a crash - a revocation included; use
   `always` where that matters), `maxmemory-policy noeviction`, a persistent volume, and its own memory
   limit. Authority keys never expire.
-- **Rollback is invisible to a revision alone.** Back up with Redis (an RDB snapshot or the AOF), and
-  after restoring call `new_generation` before the authority serves (tested). A consumer can detect
-  a missed one: remember the highest revision seen per (store_id, generation) and refuse a decision
-  with a lower one.
+- **A restore brings back what was revoked since the backup** - that is why a restored authority
+  serves nothing until recovery has rotated every credential. Grants revoked after the backup are back
+  and must be revoked again; recovery requires acknowledging that. A consumer can also detect a
+  rollback: remember the highest revision seen per (store_id, generation) and refuse a decision with a
+  lower one.
 - A hash identifies a version of a record - not who wrote it, nor that it is current.
 
 ## Command line
 
-`grundwerk init | bootstrap | check | export | new-generation` against Grundwerk's Redis
-(`--redis` or `GRUNDWERK_REDIS`; `--authority` or `GRUNDWERK_AUTHORITY` when it holds several;
-tokens from `GRUNDWERK_TOKEN`, never from arguments).
+`grundwerk init | serve | bootstrap | check | export | new-generation | backup | restore | recover |
+migrate | doctor` - `--data-dir` (managed) or `--redis` (external); tokens from `GRUNDWERK_TOKEN`,
+never from arguments.
