@@ -9,9 +9,11 @@ anything: nothing is renamed, normalized, merged or deleted.
   (K3), and group names in one namespace that are equal after NFC normalization.
 
 Findings carry ids and the offending code points; names are shown with ascii() escapes, so that
-control and bidirectional characters cannot change how the report displays. Credentials and
-verifiers are not read. Reported by `grundwerk doctor` (local administration, with access to the
-authority's Redis); docs/identifiers.md says how to resolve each finding."""
+control and bidirectional characters cannot change how the report displays. The credentials table
+is not read. Enrollment records are read whole - their verifier with them, in memory - and only
+their id and label are used: nothing secret is in a finding. Reported by `grundwerk doctor`
+(local administration, with access to the authority's Redis); docs/identifiers.md says how to
+resolve each finding."""
 from collections import defaultdict
 from typing import Dict, List
 

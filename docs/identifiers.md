@@ -22,14 +22,19 @@ pattern, and on any `isalnum()`, which accepts letters and digits of every scrip
 
 ## Human-readable names
 
-Group names (at most 100 characters) and principal labels (at most 200), when created or renamed:
+Group names (at most 100 characters), principal labels (at most 200) and the label a node gives when
+it enrolls (at most 128), when created or renamed:
 
 - are stored in Unicode NFC: input in NFD ("A" + combining diaeresis) is stored as "Ä";
 - refuse the Unicode general categories Cc (controls), Cf (format characters, including the
   bidirectional embeddings, overrides and isolates U+202A–U+202E and U+2066–U+2069), Cs (surrogates),
   Co (private use), Cn (unassigned, including noncharacters), Zl and Zp (line and paragraph separators);
 - refuse leading and trailing whitespace;
-- count their length after normalization, in the Python API as in the HTTP API.
+- count their length after normalization. The core applies the limit, so the Python API and the HTTP
+  API agree. The HTTP API also bounds the raw input, for request safety only, at four times the
+  limit: no character decomposes into more than four code points, so every input whose NFC form fits
+  the limit passes that bound (100 × "Ä" typed in NFD is 200 code points and is accepted as a
+  100-character name).
 
 Group names are unique per namespace in NFC: a group whose name equals an existing one after
 normalization is refused, with the existing group's id in the message. The check runs in the same
@@ -66,17 +71,35 @@ rule stays in force, with the same digest, roles and decisions. Names are served
 and changing another field of a principal (its status, for example) leaves its label alone.
 
 `grundwerk doctor` reports what a store holds that would be refused as new input today. It runs one
-read transaction, changes nothing, shows names with escapes (`'Ärzte'`), and reads no
-credentials. Each finding is a warning (`compatibility: …`):
+read transaction, changes nothing, and shows names with escapes (`'A\u0308rzte'`). It does not read the
+credentials table. Enrollment records are read whole, their verifier with them, but only their id
+and label are used; nothing secret appears in a finding. Each finding is a warning
+(`compatibility: …`):
 
 | Finding | What it means | How to resolve it |
 |---|---|---|
-| `policy domain` | A registered domain is not ASCII | It keeps working. To replace it, register a new ASCII domain with the same roles, grant them, and revoke the old grants. Changing a registered policy is a migration, never automatic. |
+| `policy domain` | A registered domain is not ASCII | It keeps working (below: how its application builds its policy). To replace it, register a new ASCII domain with the same roles, grant them, and revoke the old grants. Changing a registered policy is a migration, never automatic. |
 | `enrollment label` | An enrollment code's label passed only because it was not checked to its end | An unused code expires (at most 24 hours). A used one is a historical record; nothing to do. |
 | `descriptor` | A node's descriptor value is not plain to its end | The node publishes its descriptors again (`put_resources`) with plain values; they replace the old ones. |
 | `principal label` | Refused characters, surrounding whitespace, or not NFC | Rename the principal (`PATCH /v1/principals/{id}`, `rename_principal`): the new label is checked and stored in NFC. Its id and grants stay. |
-| `group name` | Refused characters, surrounding whitespace, or not NFC | There is no group rename. Create a group with a valid name, add the same members and grants, then remove them from the old group. Ids of principals and grants stay. |
+| `group name` | Refused characters, surrounding whitespace, or not NFC | There is no group rename. Create a group with a valid name, add the same members, grant the new group the same roles, then remove the members from the old group and revoke its grants. Principal ids stay. The new group and its grants have new ids: the permissions are equivalent, the grant records are new ones. |
 | `group name collision` | Two groups in one namespace are equal after NFC | Decide which one to keep. Move members and grants as above, and leave the other group empty. |
 
 Until then, creating a group whose name equals a legacy one after normalization is refused, with
 that group's id in the message.
+
+### An application whose domain is a legacy one
+
+An application passes its policy to `Authority(store, policy)`, which compares it with the registered
+one. `Policy(...)` and `Policy.from_dict(...)` apply today's rule and refuse a non-ASCII domain. An
+application whose domain was registered before 0.1.4 (say `café`) therefore builds its policy with
+`Policy.load(...)`, which applies the rule of 0.1.3 and is meant for policies already registered:
+
+```python
+policy = Policy.load({"domain": "café", "administers": {"café.admin": ["café.admin", "café.runner"]},
+                      "bootstrap_role": "café.admin", "version": "cafe-roles/1"})
+authority = Authority(store, policy)      # opens: the digest equals the registered policy's
+```
+
+`Policy.load` registers nothing: `bootstrap` and `register_domain` refuse a non-ASCII domain however
+the policy was built.

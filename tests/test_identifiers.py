@@ -372,3 +372,52 @@ def test_kept_the_guard_finds_what_it_is_meant_to_find():
                        "re.match(r'^a$', x)\nre.match(r'^a', x)\nx.isalnum()\n")
     assert _guard(sample) == [(4, "_A.match"), (8, "re.match"), (10, "isalnum")]
     assert re.compile(r"^[a-z]+$").match("abc\n")        # the defect the guard exists for
+
+
+# ------------------------------------------------------------------ after the auditor's validation of 1aadfdc
+
+def test_defect_http_counts_a_name_after_normalization(auth):
+    """F1: the HTTP API agrees with the core - 100 x "Ä" typed in NFD (200 code points) is a
+    100-character group name; 101 characters in NFC are refused by the core."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from grundwerk.server import create_app
+    client = TestClient(create_app(auth))
+    h = {"Authorization": f"Bearer {auth.admin}"}
+    nfd = unicodedata.normalize("NFD", "Ä" * 100)
+    assert len(nfd) == 200
+    r = client.post("/v1/groups", headers=h, json={"name": nfd})
+    assert r.status_code < 300, r.text
+    assert [g["name"] for g in auth.list_groups(auth.admin) if g["id"] == r.json()["id"]] == ["Ä" * 100]
+    assert client.post("/v1/groups", headers=h, json={"name": "g" * 101}).status_code in (400, 422)
+    r = client.post("/v1/principals", headers=h,
+                    json={"kind": "human", "label": unicodedata.normalize("NFD", "Ü" * 200)})
+    assert r.status_code < 300, r.text
+    pid = r.json()["id"]
+    assert auth.get_principal(auth.admin, pid)["label"] == "Ü" * 200
+    r = client.patch(f"/v1/principals/{pid}", headers=h, json={"label": unicodedata.normalize("NFD", "Ö" * 200)})
+    assert r.status_code < 300, r.text
+    assert client.post("/v1/principals", headers=h, json={"kind": "human", "label": "p" * 201}).status_code in (400, 422)
+
+
+def test_defect_a_node_label_is_at_most_128_characters_in_the_core(reg, auth):
+    _, code = reg.create_enrollment(auth.admin, "gpu-a")
+    with pytest.raises(ValueError):
+        reg.enroll(code, "n" * 129)
+    node, _ = reg.enroll(code, unicodedata.normalize("NFD", "Ä" * 128))
+    assert auth.get_principal(auth.admin, node)["label"] == "Ä" * 128
+
+
+def test_defect_the_owner_of_a_legacy_domain_opens_its_store_with_policy_load(legacy_store):
+    """O1: the application owning `café` cannot build its policy with Policy() or from_dict any
+    more; Policy.load (the rule of 0.1.3, for registered policies) opens the store as before."""
+    fx, store = legacy_store
+    registered = store.run(lambda t: t.meta())["policies"]["café"]
+    with pytest.raises(ValueError):
+        Policy.from_dict(registered)
+    owner = Policy.load(registered)
+    assert owner.digest == fx["policies"]["café"]
+    a = Authority(store, owner)
+    assert a.check(fx["tokens"]["runner"], Scope(), ["café.runner"]).outcome == "allowed"
+    with pytest.raises(ValueError):           # loading registers nothing
+        a.register_domain(fx["tokens"]["admin"], Policy.load({**registered, "domain": "thé"}), fx["ids"]["admin"])

@@ -23,6 +23,11 @@ human-readable names are Unicode. Nothing stored is renamed, normalized or rewri
 - **`grundwerk doctor`** reports, read-only, what a store written before 0.1.4 holds that would be
   refused as new input: non-ASCII domains, node identifiers not plain to their end, names with refused
   characters or not in NFC, and NFC collisions of group names.
+- The HTTP API counts name lengths as the core does, after normalization: its models bound the raw
+  input at four times the limit, for request safety only (no character decomposes into more than
+  four code points). A node's enrollment label is at most 128 characters in the core too.
+- An application owning a domain registered before 0.1.4 that is not ASCII builds its policy with
+  `Policy.load(...)`; `Policy(...)` and `from_dict` apply today's rule (docs/identifiers.md).
 - A test parses the source and fails on `match()` with a `$`-anchored pattern and on `isalnum()`.
 - Unchanged: decision hashes (v2 and v3) and their vectors, policy, principal and descriptor digests,
   the store schema, backups, authority and store identity.

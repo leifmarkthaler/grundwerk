@@ -37,6 +37,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import names
 from .authority import Authority, NotAuthorized, Policy
 from .scope import Scope, ScopeError
 from .store import Conflict, Unavailable
@@ -68,14 +69,15 @@ class WhoamiRequest(Strict):
     credential: str = Field(min_length=1, max_length=512)
 
 
+# name and label fields: a raw bound for request safety; the limit itself is the core's, after NFC
 class PrincipalCreate(Strict):
     kind: str
-    label: str = Field(min_length=1, max_length=200)
+    label: str = Field(min_length=1, max_length=names.LABEL_MAX * names.RAW_FACTOR)
     namespace: Optional[str] = None
 
 
 class PrincipalChange(Strict):
-    label: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    label: Optional[str] = Field(default=None, min_length=1, max_length=names.LABEL_MAX * names.RAW_FACTOR)
     status: Optional[str] = None
 
 
@@ -86,7 +88,7 @@ class CredentialIssue(Strict):
 
 
 class GroupCreate(Strict):
-    name: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=names.GROUP_NAME_MAX * names.RAW_FACTOR)
     namespace: Optional[str] = None
 
 
@@ -119,7 +121,7 @@ class NodeChange(Strict):
 
 class Enroll(Strict):
     code: str = Field(min_length=1, max_length=256)
-    label: str = Field(min_length=1, max_length=128)
+    label: str = Field(min_length=1, max_length=names.NODE_LABEL_MAX * names.RAW_FACTOR)
     descriptors: Optional[List[Dict[str, Any]]] = None
 
 

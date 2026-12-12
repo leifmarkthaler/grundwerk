@@ -29,6 +29,11 @@ from typing import List
 REFUSED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 GROUP_NAME_MAX = 100
 LABEL_MAX = 200
+NODE_LABEL_MAX = 128        # a node's label, given when it enrolls
+# The HTTP API bounds the raw input generously, for request safety only: input in another
+# normalization form can be longer than its NFC form (up to 4 code points per character in NFD).
+# The normative limit is the core's, counted after NFC.
+RAW_FACTOR = 4
 
 
 def _codes(chars) -> str:
