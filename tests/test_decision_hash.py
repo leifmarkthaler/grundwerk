@@ -276,3 +276,12 @@ def test_the_vendored_javascript_keeps_its_license_and_attribution():
     assert "Samuel Erdtman" in note and "Apache-2.0" in note and "github.com/erdtman/canonicalize" in note
     digest = hashlib.sha256(open(os.path.join(d, "canonicalize.js"), "rb").read()).hexdigest()
     assert digest in note                                              # unmodified copy
+
+
+def test_grundwerk_is_mit_and_the_vendored_code_keeps_apache():
+    root = os.path.dirname(HERE)
+    assert open(os.path.join(root, "LICENSE"), encoding="utf-8").read().startswith("MIT License")
+    import tomllib
+    meta = tomllib.load(open(os.path.join(root, "pyproject.toml"), "rb"))["project"]
+    assert meta["license"] == "MIT" and meta["license-files"] == ["LICENSE"]
+    assert "Apache License" in open(os.path.join(HERE, "js", "canonicalize", "LICENSE"), encoding="utf-8").read(200)

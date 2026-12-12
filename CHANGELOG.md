@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.1.2 - 2026-12-12
+## 0.1.3 - 2026-12-12
+
+- **License: MIT** (was Apache-2.0). Releases up to and including 0.1.2 were published under
+  Apache-2.0 and keep it; from 0.1.3 grundwerk is MIT, like Gleitzeit and Planspiel. Package metadata
+  (`License-Expression: MIT`) and LICENSE changed accordingly; no code change.
+- Third-party licenses unchanged: the test-only vendored `canonicalize` (tests/js) stays Apache-2.0
+  with its license text and attribution.
+
+## 0.1.2 - 2026-12-12 (Apache-2.0)
 
 Decision hashes in RFC 8785 (JCS), so they can be reproduced in any language - the basis for keeping
 decisions as evidence across systems (and, later, for signing them). Includes 0.1.1, which was tagged

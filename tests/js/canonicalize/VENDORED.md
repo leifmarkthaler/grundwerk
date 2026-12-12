@@ -8,3 +8,5 @@ License compliance (Apache-2.0, section 4): the full license text is kept here (
 package ships no NOTICE file and the source file carries no copyright header to retain; the file is
 not modified (its SHA-256 above is checked by tests/test_decision_hash.py). It is a test fixture only:
 not in the wheel or the source archive, not a runtime requirement.
+
+Grundwerk itself is MIT-licensed from 0.1.3; this vendored file keeps its own Apache-2.0 license.

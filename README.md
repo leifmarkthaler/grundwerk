@@ -36,9 +36,9 @@ grundwerk --data-dir ~/.grundwerk init    # needs redis-server on the PATH
 grundwerk --data-dir ~/.grundwerk serve
 ```
 
-Documentation: [identity and the service](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.2/docs/identity.md) · [nodes](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.2/docs/nodes.md) ·
-[the decision hash](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.2/docs/decision-hash.md) ·
-[changelog](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.2/CHANGELOG.md)
+Documentation: [identity and the service](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.3/docs/identity.md) · [nodes](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.3/docs/nodes.md) ·
+[the decision hash](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.3/docs/decision-hash.md) ·
+[changelog](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.3/CHANGELOG.md)
 
 ### Scope
 
@@ -94,3 +94,10 @@ Grundwerk provides the infrastructure foundation for the Gleitzeit ecosystem.
 - **Weitblick** — predictive runtime oversight (planned).
 
 Grundwerk operates independently of these applications and does not require a workflow engine.
+
+### License
+
+MIT (see [LICENSE](LICENSE)) from 0.1.3; releases up to and including 0.1.2 were published under
+Apache-2.0 and keep that license. Third-party code keeps its own license: the test-only copy of
+`canonicalize` (Samuel Erdtman) in `tests/js/canonicalize/` is Apache-2.0, with its license text and
+attribution there.
