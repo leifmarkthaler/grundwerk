@@ -19,7 +19,7 @@ from typing import Dict, List, Literal, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
-from . import hashing, ids
+from . import hashing, ids, names
 from .authority import INFRA_ADMIN, Authority, Decision, NotAuthorized, _verifier
 from .scope import INSTALLATION, Scope
 
@@ -192,6 +192,7 @@ class Registry:
         (node id, token); the token is shown only here - if the answer is lost after the commit, an
         administrator re-enrolls the node with a new code."""
         parsed = [] if descriptors is None else validate_descriptors(list(descriptors))
+        label = names.check(label, "label", names.LABEL_MAX)          # the node principal's label
         parts = code.split(".") if isinstance(code, str) else []
         if len(parts) != 3 or parts[0] != CODE_PREFIX or not ids.is_id(parts[1], "enrollment"):
             raise InvalidCode("invalid enrollment code")

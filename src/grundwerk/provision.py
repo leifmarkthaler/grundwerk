@@ -31,7 +31,7 @@ import secrets
 import time
 from typing import Dict, Optional
 
-from . import ids
+from . import ids, names
 from .authority import INFRA, INFRA_ADMIN, Authority, Policy, _verifier
 from .scope import INSTALLATION
 from .store import RedisStore
@@ -65,6 +65,9 @@ def provision(store: RedisStore, handover: str, admin_label: str = "administrato
         raise ProvisionError("a legacy token belongs to an application - give its policy")
     if legacy_token is not None and not (16 <= len(legacy_token) <= 512):
         raise ProvisionError("the legacy token must be 16 to 512 characters")
+    for label in (admin_label, service_label):            # refused before the handover file exists
+        if label is not None:
+            names.check(label, "label", names.LABEL_MAX)
     # phase 1
     if os.path.exists(handover):
         with open(handover) as f:

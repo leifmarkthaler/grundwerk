@@ -37,7 +37,7 @@ from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
 
-from . import hashing, ids
+from . import hashing, ids, names
 from .scope import INSTALLATION, Scope
 from .store import Conflict, Store, Txn, Unavailable
 
@@ -585,6 +585,7 @@ class Authority:
     def _new_principal(self, txn, kind, label, namespace, created_by, pid: Optional[str] = None) -> str:
         if kind not in KINDS:
             raise ValueError(f"kind {kind!r}: one of {KINDS}")
+        label = names.check(label, "label", names.LABEL_MAX)
         pid = pid or ids.new_id(kind)
         txn.put("principals", pid, {"id": pid, "kind": kind, "label": label, "status": "active",
                                     "namespace": namespace, "created_at": self.clock(), "created_by": created_by})
@@ -628,6 +629,8 @@ class Authority:
         return self._admin(actor, "principal.create", op)
 
     def rename_principal(self, actor: str, principal_id: str, label: str) -> None:
+        label = names.check(label, "label", names.LABEL_MAX)
+
         def op(txn, p, can, refuse):
             q = txn.get("principals", principal_id) or refuse("no such principal")
             if not can.administer(self._home(q)):
@@ -703,14 +706,22 @@ class Authority:
         self._admin(actor, "credential.revoke", op, guard_last_admin=True)
 
     def create_group(self, actor: str, name: str, namespace: Optional[str] = None) -> str:
+        """Group names are unique per namespace in NFC: one equal after normalization - also one
+        stored before 0.1.4 in another form - is refused, naming it. Checked inside the
+        transaction, which a concurrent write makes run again against the new state."""
         home = Scope(namespace=namespace) if namespace else INSTALLATION
+        name = names.check(name, "group name", names.GROUP_NAME_MAX)
 
         def op(txn, p, can, refuse):
             if not can.administer(home):
                 refuse(f"may not create groups in {home}")
             key = f"group_name:{namespace or ''}:{name}"
-            if txn.members(key):
-                raise ValueError(f"group {name!r} exists in {home}")
+            same = sorted(g["id"] for g in txn.all("groups").values()
+                          if g.get("namespace") == namespace and names.key(g["name"]) == name)
+            if same or txn.members(key):
+                existing = txn.get("groups", same[0]) if same else None
+                raise ValueError(f"group {name!r} exists in {home}" + (
+                    f": {existing['id']} {existing['name']!r} (equal after NFC normalization)" if existing else ""))
             gid = ids.new_id("group")
             txn.put("groups", gid, {"id": gid, "name": name, "namespace": namespace, "created_at": self.clock(),
                                     "created_by": p["id"]})
