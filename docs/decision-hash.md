@@ -4,12 +4,13 @@ Every decision Grundwerk returns - `check`, `decide_for`, `POST /v1/decisions`, 
 inside a refusal (401/403) - carries `decision_hash`. An application that keeps a decision as evidence
 (Gleitzeit seals it with the attempt it authorized) can recompute that hash offline, without Grundwerk
 and without grundwerk's code. This page is the contract. Fixed examples, computed without grundwerk:
-`tests/vectors/decision-hash-v3.json` (checked in the tests against the RFC 8785 author's JavaScript
-implementation as well) and `tests/vectors/decision-hash-v2.json`.
+`tests/vectors/decision-hash-v4.json` (valid and invalid) and `decision-hash-v3.json` (both checked in
+the tests against the RFC 8785 author's JavaScript implementation as well), and `decision-hash-v2.json`.
 
 | Version | Hash text | Canonical bytes | Made by |
 |---|---|---|---|
-| **v3** (current) | `grundwerk:decision:v3:sha256:<64 hex>` | RFC 8785 (JCS) | 0.1.2 and later |
+| **v4** (current) | `grundwerk:decision:v4:sha256:<64 hex>` | RFC 8785 (JCS), with `context` and `nonce` under the v4 rules | 0.1.5 and later |
+| v3 | `grundwerk:decision:v3:sha256:<64 hex>` | RFC 8785 (JCS) | 0.1.2 - 0.1.4 |
 | v2 (legacy) | `sha256:<64 hex>` | Python sorted-key compact JSON | 0.1.0 - 0.1.1 |
 
 ## What the hash shows - and what not
@@ -23,6 +24,103 @@ implementation as well) and `tests/vectors/decision-hash-v2.json`.
   nothing today - ask again.
 - Decisions are not stored in Grundwerk (they are reads): the hash identifies a decision, it cannot be
   looked up later. Whoever needs it later keeps the whole body.
+
+## v4 - operation-bound decisions (0.1.5)
+
+A caller can bind a decision to one operation: `check`, `decide_for`, `POST /v1/decisions` and the
+clients' `decide` take an optional **`context`** (a small JSON object naming the operation) and an
+optional **`nonce`** (a fresh random value per operation). Both are echoed in the decision and covered
+by its hash. Gleitzeit puts into the context the action, the resource, the run, task and attempt, the
+input and definition digests, the initiator and the delegation reference.
+
+### What a v4 decision attests - and what not
+
+It attests: *requester Q (for `decide_for`) asked about credential X, with context C and nonce N;
+Grundwerk authenticated X as principal P and decided outcome O for roles R on scope S, at store state
+(authority, store, generation, revision), at time `at` on Grundwerk's clock.*
+
+It does **not** attest:
+
+- **that the context is true.** Context and nonce are **not evaluated**: policy evaluation ignores
+  them, the outcome is the same with or without them; they are echoed, never interpreted. Grundwerk
+  does not know whether the run, task or attempt exists, or whether a digest matches anything;
+- that the nonce is random or unused (see single use below);
+- that the decision is still current: it reflects the store at its recorded revision; a revocation
+  committed at a later revision is not reflected. Whether a committed revocation survives a crash
+  depends on Redis persistence - `appendfsync always` where revocations matter (`grundwerk doctor`
+  warns otherwise; [identity](identity.md));
+- that a Grundwerk authority issued it (content consistency only, as for every version).
+
+**Single use is the caller's duty.** Grundwerk stores no nonce and refuses no repeat: the same nonce in
+two requests gives two decisions. The caller marks a nonce consumed atomically with admitting the
+operation (Gleitzeit does so), and rejects a second use.
+
+**Nothing is stored or logged.** Grundwerk keeps no decision, context or nonce: decisions are
+returned, not written to its store or its log, and Grundwerk writes no log lines about them. Its error
+responses and exception messages name the rule that was broken, never a value of the request. (The
+decision in a 401/403/503 response is the answer to the caller, with its echo - not a diagnostic.)
+
+### The calculation
+
+```
+decision_hash = "grundwerk:decision:v4:sha256:" + hex( SHA-256( "grundwerk:decision:v4" || 0x00 || JCS(body) ) )
+```
+
+Exactly v3's construction (below) with its own tag, and with two requirements on `body` (the decision
+without `decision_hash`):
+
+- it has the keys `context` and `nonce` - `null` when not given. Every decision made by 0.1.5 or
+  later is v4, also one without context or nonce;
+- their values satisfy the rules below. A v4 decision that breaks any of them does not verify.
+
+### The rules (normative; frozen with the tag)
+
+These rules are part of v4: a verifier in any language implements them from this section. **They do
+not change under the tag `grundwerk:decision:v4`** - any change to them is a new tag.
+
+**Context**: `null`, or a JSON object, where:
+
+| Rule | Bound |
+|---|---|
+| Value types | object, array, string, integer, `true`, `false`, `null` - **no non-integer numbers** (a value parsed as a floating-point number, also `1.0` or `-0.0`, is refused) |
+| Integers | within -(2^53 - 1) and +(2^53 - 1) inclusive |
+| Depth | objects **and** arrays each count one level; the context object itself is depth 1; at most **4** (so `{"a": {"b": {"c": {}}}}` and `{"a": [[[]]]}` are depth 4, one more container is 5 and refused) |
+| Keys | each key fully matches `[a-z0-9_.-]{1,64}` (ASCII) |
+| Keys per object | at most **32** |
+| Keys in the whole context | at most **64**, counting the keys of every object at every depth |
+| Arrays | at most **32** elements |
+| Strings | at most **512 code points** (not UTF-16 units, not bytes); valid Unicode (no lone surrogates, U+D800 to U+DFFF); none of the code points **U+0000 to U+001F, U+007F, U+0080 to U+009F**. Every other code point is allowed and kept byte-exact - no normalization, and no rule based on Unicode categories, so verifiers with different Unicode versions agree |
+| Size | the RFC 8785 serialization of the context (UTF-8) is at most **4096 bytes** |
+
+**Nonce**: `null`, or a string fully matching `[A-Za-z0-9_-]{22,64}` (base64url without padding; 22
+characters carry 132 bits, enough for the at least 128 random bits the caller generates). Grundwerk
+checks the format only.
+
+An invalid context or nonce in a request is **refused as an error** - `ValueError` in Python, 400 or
+422 over HTTP - before any transaction; never coerced, truncated or normalized, never turned into a
+decision of any outcome. Over HTTP, `/v1/decisions` also bounds its request before parsing it: the
+body size while reading (1 MiB by default), the bracket nesting (at most 8, outside strings) by a scan
+without recursion, then a strict parse (duplicate keys, NaN, Infinity, numbers beyond a double and
+invalid UTF-8 refused).
+
+### The echo, and how to compare it
+
+The decision carries the context **in canonical form**: the value as parsed, so key order and
+whitespace are not preserved and `-0` (an integer literal) becomes `0`. Compare canonically:
+
+```
+JCS(context sent) == JCS(context in the decision)     and     nonce sent == nonce in the decision
+```
+
+The grundwerk client does this for you: when you pass `context` and/or `nonce`, `decide` accepts an
+answer only if it carries a valid v4 hash, the canonically equal context and the identical nonce -
+otherwise it raises `Unavailable`, never returning an unbound decision. Evidence attached to errors is
+checked the same way: the decision in a 401/403 (`NotAuthorized.decision`) or a 503
+(`Unavailable.decision`) is the received one only if it passes; otherwise a placeholder whose reason
+starts with `evidence rejected:`, without a hash and without a received body.
+
+Fixed examples: `tests/vectors/decision-hash-v4.json` - valid ones (every outcome, the depth, size and
+integer boundaries, `-0`, null fields) and invalid ones, each with the rule it breaks.
 
 ## v3 - the calculation
 
@@ -43,9 +141,11 @@ decision_hash = "grundwerk:decision:v3:sha256:" + hex( SHA-256( "grundwerk:decis
   - integers only within +-(2^53 - 1) - beyond that a double cannot hold them exactly.
 - Refused (the hash cannot be computed; `verify_decision` answers False): NaN and infinities,
   integers beyond +-(2^53 - 1), strings that are not valid Unicode (lone surrogates).
-- In Python: `grundwerk.hashing.decision_hash(body)`, `decision_canonical(body)`,
+- In Python: `grundwerk.hashing.decision_hash(body, "v3")`, `decision_canonical(body, "v3")`,
   `verify_decision(body)`; Grundwerk uses the maintained `rfc8785` package, not its own encoder. In
-  JavaScript: `canonicalize` (Erdtman), as the tests do.
+  JavaScript: `canonicalize` (Erdtman), as the tests do. Since 0.1.5 `decision_hash(body)` without a
+  version computes **v4**; name `"v3"` to compute a v3 hash. Verification is unaffected - it reads the
+  version from the hash.
 
 ## v2 (legacy) - verified as before
 
@@ -65,9 +165,12 @@ Python means reproducing Python's `json` module - one reason for v3.
 
 `verify_decision(body)` reads the version from the hash text and applies exactly that version's rules:
 
-- `grundwerk:decision:v3:sha256:` + 64 lowercase hex -> v3; `sha256:` + 64 lowercase hex -> v2;
-- anything else - another version (`...:v4:...`), another algorithm, wrong length, uppercase hex, no
-  hash - is **not valid** (fail closed); there is no fallback to other rules;
+- `grundwerk:decision:v4:sha256:` + 64 lowercase hex -> v4; `grundwerk:decision:v3:sha256:` + 64
+  lowercase hex -> v3; `sha256:` + 64 lowercase hex -> v2;
+- anything else - another version (`...:v5:...`), another algorithm, wrong length, uppercase hex, no
+  hash - is **not valid** (fail closed); there is no fallback to other rules. The tag is inside the
+  hashed bytes, so one body cannot verify under two versions: a v4 hash relabelled as v3, or the
+  reverse, does not verify;
 - content that cannot be canonicalized is not valid; malformed input is a False, never an exception.
 
 Denied, unauthenticated and unavailable decisions are hashed and verified exactly like allowed ones.
@@ -97,6 +200,16 @@ clock, part of the hash - two otherwise equal decisions differ.
 
 ## Compatibility
 
+- **0.1.5 servers make v4 decisions** - all of them, with `context` and `nonce` `null` when not given.
+- **A client of 0.1.4 or earlier** against a 0.1.5 server: it still reads decisions (`allowed`,
+  `principal`, the unknown fields kept in `received`), but `verify_decision` answers **False** for a v4
+  hash - an unknown version there (strict dispatch) - and it cannot send a context or nonce. A
+  Gleitzeit pinned to 0.1.4 that verifies decisions therefore fails closed; one that does not verify
+  would act on decisions it cannot check. Gleitzeit 0.6.0 needs 0.1.5 or later. (Gleitzeit 0.5.9 does
+  not consume decisions.)
+- **A 0.1.5 client against a 0.1.4 server**: an unbound request works as before (v3 decisions, which it
+  verifies); a bound request (context or nonce) is refused as `Unavailable` - the old server rejects
+  the fields or answers without them, and an unbound answer is never returned.
 - 0.1.2 servers make v3 decisions. A 0.1.2 client verifies v2 and v3.
 - A 0.1.1 client receiving a v3 decision: its `verify_decision` answers False (it knows only
   `sha256:`) - an explicit non-valid result, never a silent pass. Upgrade the client. (0.1.1 was tagged
@@ -106,6 +219,6 @@ clock, part of the hash - two otherwise equal decisions differ.
 ## Evolution
 
 Any change - a field added, removed or renamed, a meaning changed, another canonicalization or hash
-function - gets a new tag (`grundwerk:decision:v4`) named in front of the hash. Earlier versions stay
+function, or any of v4's rules - gets a new tag named in front of the hash. Earlier versions stay
 verifiable with their own rules. Other Grundwerk hashes (policies, principals, resource descriptors,
-backups) are separate formats with their own tags; they are unchanged in 0.1.2.
+backups) are separate formats with their own tags; they are unchanged in 0.1.5.

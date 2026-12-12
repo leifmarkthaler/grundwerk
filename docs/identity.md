@@ -77,7 +77,11 @@ scope - a requester without it is refused and learns nothing that depends on the
 A decision is evidence: the principal `(authority_id, id, kind)`, the matched grants and roles, the
 domain and its policy's version and digest, the requester (for `decide_for`), and the state it used - `(authority_id, store_id, generation,
 revision)` - with a hash over all of it ([the decision hash](decision-hash.md): how to keep a decision
-and verify it offline; it shows content consistency, not who issued it). Credential, principal, memberships and grants are read in
+and verify it offline; it shows content consistency, not who issued it). Since 0.1.5 a caller can bind a
+decision to one operation: `check(..., context=, nonce=)` and `decide_for(..., context=, nonce=)` echo a
+small JSON `context` and a `nonce` in the decision, under its hash (v4). They are never evaluated -
+the outcome is the same without them - and Grundwerk neither stores nor logs them; using a nonce only
+once is the caller's duty (rules and semantics: [the decision hash](decision-hash.md#v4---operation-bound-decisions-015)). Credential, principal, memberships and grants are read in
 one consistent transaction: a decision never mixes two states (tested under concurrent changes,
 and shown to fail when the consistency check is removed).
 
@@ -210,9 +214,11 @@ command line. The caller authenticates with its own credential (`Authorization: 
 credential being judged travels only in a request body; neither appears in a URL or a log (access
 logging is off).
 
-- `POST /v1/decisions` - `decide_for`: an application's service asks about a user's credential. 200
-  with the decision (also when the user is unauthenticated - that is an answer); 403 for a requester
-  without `grundwerk.decide.<domain>`, with nothing about the user.
+- `POST /v1/decisions` - `decide_for`: an application's service asks about a user's credential, with an
+  optional `context` and `nonce` (0.1.5). 200 with the decision (also when the user is unauthenticated -
+  that is an answer); 403 for a requester without `grundwerk.decide.<domain>`, with nothing about the
+  user; 400/422 for an invalid request (size and nesting bounded before parsing, strict JSON; the error
+  names the rule, never a value); 503 with the `unavailable` decision when there is one.
 - `POST /v1/whoami` - for decider services: whose credential is this.
 - User management: `GET/POST /v1/principals`, `GET/PATCH /v1/principals/{id}`, `POST/DELETE
   /v1/credentials`, `GET/POST /v1/groups`, `POST/DELETE /v1/groups/{id}/members`, `GET/POST/DELETE
@@ -231,7 +237,15 @@ unavailable, migrating or awaiting recovery.
 from grundwerk.client import Client
 with Client(socket=".../api.sock", token=service_token) as gw:          # or url="https://...", verify=ca_file
     d = gw.decide(user_token, Scope(namespace="research"), {"gleitzeit.runner"})
+    bound = gw.decide(user_token, Scope(namespace="research"), {"gleitzeit.runner"},
+                      context={"action": "task.attempt", "run": run_id, "attempt": 2},
+                      nonce=secrets.token_urlsafe(16))
 ```
+
+A bound request (`context` and/or `nonce`) is checked before it is sent, and its answer accepted only
+as the bound decision asked for: a valid v4 hash, the context canonically equal, the nonce identical -
+otherwise `Unavailable` (also when the server is older than 0.1.5). Decisions attached to errors are
+checked the same way; one that fails is replaced by a placeholder (`evidence rejected: ...`).
 
 A unix socket locally, HTTPS remotely (plain `http://` refused; `verify` = the system trust store, a CA
 file or an SSL context - tested with an internal CA: trusted works, unknown is refused). Errors fail

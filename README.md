@@ -14,10 +14,12 @@ Grundwerk operates independently of Gleitzeit at runtime, but its scope and deve
 
 Status: **0.1.0 (alpha)** — the identity authority and the node registry. Interfaces may still change.
 
-### In 0.1.0
+### In 0.1
 
 - **Identity and authorization**: principals, credentials, groups and scoped grants; decisions with
   evidence; Grundwerk's infrastructure roles and per-application policies (`gleitzeit.*`) in one engine.
+- **Operation-bound decisions** (0.1.5): a decision can echo a caller's context and nonce under its
+  hash (v4), so an application binds it to exactly one operation and verifies that offline.
 - **Its own Redis** — never shared with Gleitzeit — run privately by Grundwerk; backups, verified
   archives, atomic restore and credential-rotating recovery; schema migrations.
 - **A local HTTP API** on a unix socket and a Python client (sync and async).
@@ -25,8 +27,8 @@ Status: **0.1.0 (alpha)** — the identity authority and the node registry. Inte
   container scope, permission-filtered discovery; the node agent.
 - Linux (x86-64, ARM64) and macOS on Apple Silicon; Python 3.11+.
 
-Execution environments and resource admission (Gleitzeit tasks in approved containers under enforced
-limits) are planned for 0.2. The scope below is the whole project, not this release.
+Execution environments and resource admission are not part of 0.1.x. The scope below is the whole
+project, not this release.
 
 ### Install
 
@@ -36,10 +38,10 @@ grundwerk --data-dir ~/.grundwerk init    # needs redis-server on the PATH
 grundwerk --data-dir ~/.grundwerk serve
 ```
 
-Documentation: [identity and the service](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/docs/identity.md) · [nodes](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/docs/nodes.md) ·
-[the decision hash](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/docs/decision-hash.md) ·
-[identifiers and names](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/docs/identifiers.md) ·
-[changelog](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/CHANGELOG.md)
+Documentation: [identity and the service](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.5/docs/identity.md) · [nodes](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.5/docs/nodes.md) ·
+[the decision hash](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.5/docs/decision-hash.md) ·
+[identifiers and names](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.5/docs/identifiers.md) ·
+[changelog](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.5/CHANGELOG.md)
 
 ### Scope
 

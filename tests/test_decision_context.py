@@ -1,7 +1,8 @@
 """Operation-bound decisions (0.1.5): context and nonce, decision hash v4 - criteria GW-C1 to GW-C8
 (claude-auditor-1 reviews/2026-12-12-grundwerk-0.1.5-acceptance-criteria.md), conditions A-J.
 
-`test_defect_*` reproduce what 0.1.4 cannot do and fail there; `test_kept_*` hold on both."""
+`test_defect_*` reproduce what 0.1.4 cannot do and fail there; `test_kept_*` hold on both;
+`test_compat_*` run the 0.1.4 client or server (from the tag) against this version."""
 import asyncio
 import json
 import os
@@ -689,3 +690,102 @@ def test_defect_the_running_service_logs_no_context_or_nonce(served, caplog, cap
     out, err = capfd.readouterr()
     for text in (caplog.text, out, err):
         assert MARK not in text and NONCE not in text
+
+
+# ------------------------------------------------------------------ against 0.1.4 (GW-C8)
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.fixture(scope="module")
+def v014(tmp_path_factory):
+    """grundwerk 0.1.4's source, from the repository's tag v0.1.4 (CI checks out with tags)."""
+    import subprocess
+    if not os.path.isdir(os.path.join(REPO, ".git")):
+        pytest.skip("compatibility with 0.1.4: needs the git repository (tag v0.1.4)")
+    d = tmp_path_factory.mktemp("v014")
+    archive = subprocess.run(["git", "-C", REPO, "archive", "v0.1.4", "src/grundwerk"], capture_output=True)
+    if archive.returncode:
+        pytest.skip(f"compatibility with 0.1.4: no tag v0.1.4 ({archive.stderr.decode()[:80]})")
+    subprocess.run(["tar", "-x", "-C", str(d)], input=archive.stdout, check=True)
+    src = str(d / "src")
+    out = subprocess.run([sys_executable(), "-c", "import grundwerk; print(grundwerk.__version__)"],
+                         env={**os.environ, "PYTHONPATH": src}, capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "0.1.4"
+    return src
+
+
+def sys_executable():
+    import sys
+    return sys.executable
+
+
+def test_compat_a_0_1_4_client_reads_0_1_5_decisions_and_cannot_verify_them(served, v014):
+    import subprocess
+    sock, w = served
+    script = ("import json, sys\n"
+              "from grundwerk.client import Client\nfrom grundwerk import hashing\n"
+              "with Client(socket=sys.argv[1], token=sys.argv[2]) as c:\n"
+              "    d = c.decide(sys.argv[3], {'namespace': 'ns-a'}, {'test.runner'})\n"
+              "print(json.dumps({'allowed': d.allowed, 'verifies': hashing.verify_decision(d.received),\n"
+              "                  'hash': d.received['decision_hash'], 'fields': sorted(d.received)}))\n")
+    r = subprocess.run([sys_executable(), "-c", script, sock, w.svc_token, w.alice_token],
+                       env={**os.environ, "PYTHONPATH": v014}, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-500:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["allowed"] is True and out["verifies"] is False                 # v4 is unknown to 0.1.4
+    assert out["hash"].startswith("grundwerk:decision:v4:sha256:") and {"context", "nonce"} <= set(out["fields"])
+
+
+def test_compat_a_0_1_5_client_refuses_a_bound_request_to_a_0_1_4_server(v014, client):
+    import subprocess
+    import time
+    from grundwerk.client import Client
+    from conftest import REDIS_URL
+    d = tempfile.mkdtemp(prefix="gw-")
+    sock = os.path.join(d, "api.sock")
+    script = ("import json, sys, time\n"
+              "import redis\n"
+              "from grundwerk import Authority, Policy, RedisStore, Scope, ids\n"
+              "from grundwerk.service import _start_api\n"
+              "pol = Policy(domain='test', administers={'test.admin': {'test.admin', 'test.runner'}},\n"
+              "             bootstrap_role='test.admin', version='test-roles/1')\n"
+              "aid = ids.new_id('authority')\n"
+              "a = Authority(RedisStore(redis.Redis.from_url(sys.argv[2]), aid, create=True), pol)\n"
+              "admin_id, admin = a.bootstrap('root')\n"
+              "svc = a.create_principal(admin, 'service', 'gleitzeit')\n"
+              "a.grant(admin, svc, 'grundwerk.decide.test', Scope())\n"
+              "alice = a.create_principal(admin, 'human', 'alice')\n"
+              "a.grant(admin, alice, 'test.runner', Scope())\n"
+              "svc_token = a.issue_credential(admin, svc)[1]\n"
+              "alice_token = a.issue_credential(admin, alice)[1]\n"
+              "_start_api(a, sys.argv[1])\n"
+              "print(json.dumps({'aid': aid, 'svc': svc_token, 'alice': alice_token}), flush=True)\n"
+              "sys.stdin.read()\n")
+    p = subprocess.Popen([sys_executable(), "-c", script, sock, REDIS_URL], env={**os.environ, "PYTHONPATH": v014},
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    aid = None
+    try:
+        line = p.stdout.readline()
+        assert line, p.stderr.read()[-500:]
+        info = json.loads(line)
+        aid = info["aid"]
+        deadline = time.monotonic() + 10
+        while not os.path.exists(sock) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        with Client(socket=sock, token=info["svc"]) as c:
+            plain = c.decide(info["alice"], Scope(), {"test.runner"})           # unbound: works as before
+            assert plain.allowed and plain.decision_hash.startswith("grundwerk:decision:v3:sha256:")
+            assert hashing.verify_decision(plain.received)
+            with pytest.raises(Unavailable):
+                c.decide(info["alice"], Scope(), {"test.runner"}, context=CTX, nonce=NONCE)
+            with pytest.raises(Unavailable):
+                c.decide(info["alice"], Scope(), {"test.runner"}, nonce=NONCE)
+    finally:
+        p.stdin.close()
+        p.terminate()
+        p.wait(10)
+        shutil.rmtree(d, ignore_errors=True)
+        if aid:
+            for k in client.scan_iter("{gw:" + aid + "}*"):
+                client.delete(k)

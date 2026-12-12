@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.1.5 - unreleased
+
+Operation-bound decisions - an integration requirement of Gleitzeit 0.6.0 under the 0.1.x feature
+freeze (criteria GW-C1 to GW-C8; design: docs/decision-context-0.1.5.md). Specification:
+[docs/decision-hash.md](docs/decision-hash.md).
+
+- **Context and nonce.** `check`, `decide_for`, `POST /v1/decisions` and both clients' `decide` take an
+  optional `context` (a JSON object) and `nonce` (base64url, 22-64 characters). Every outcome echoes
+  them in canonical form - allowed, denied, unauthenticated, unavailable, and the requester refusals.
+  They are never evaluated, and Grundwerk neither stores nor logs them. The decision holds a read-only
+  deep copy of the context. Single use of a nonce is the caller's duty.
+- **Decision hash v4** (`grundwerk:decision:v4:sha256:...`) for every new decision, with `context` and
+  `nonce` always present (`null` when not given). Its bounds - 4096 canonical bytes, depth 4 (objects
+  and arrays), 32 keys per object and 64 in all, keys `[a-z0-9_.-]{1,64}`, 32 array elements, strings
+  of 512 code points without U+0000-U+001F, U+007F, U+0080-U+009F, integers within +-(2^53-1), no
+  floats - are part of v4 and frozen with its tag. v2 and v3 verify unchanged.
+- **Changed default:** `hashing.decision_hash(body)` and `decision_canonical(body)` now compute v4;
+  pass `"v3"` for a v3 hash. Verification is unaffected (it reads the version from the hash).
+- **Invalid context or nonce is an error** (`ValueError`, HTTP 400/422) before any transaction - never
+  a decision.
+- **`/v1/decisions`** bounds the request before parsing (size while reading, bracket nesting by a scan
+  without recursion), parses strictly (duplicate keys, NaN, numbers beyond a double refused), and its
+  errors name the rule, never a value of the request. A 503 carries the `unavailable` decision when
+  there is one.
+- **The clients** accept a bound request's answer only with a valid v4 hash, the context canonically
+  equal and the nonce identical - otherwise `Unavailable`; evidence attached to 401/403/503 errors is
+  checked the same way (a placeholder `evidence rejected: ...` when it fails). A 422 to a bound request
+  (a server before 0.1.5) is `Unavailable`. `Unavailable.decision` carries an attached decision.
+- **Compatibility:** a client of 0.1.4 or earlier reads 0.1.5 decisions but cannot verify them (v4 is
+  unknown to it); a 0.1.5 client's bound request to an older server is refused as `Unavailable`.
+- Fixed v4 vectors (valid and invalid), computed without grundwerk and checked in Node.
+- Unchanged: the store schema, policy, principal and descriptor digests, backups, identities.
+
 ## 0.1.4 - unreleased
 
 Identifier validation (a maintenance release under the 0.1.x feature freeze; auditor review of

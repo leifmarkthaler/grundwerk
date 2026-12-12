@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0               # tags: the compatibility tests run the v0.1.4 client and server
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: ${{ matrix.python }}

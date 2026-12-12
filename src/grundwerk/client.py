@@ -153,6 +153,11 @@ class _Core:
             raise NotAuthorized(ev if ev is not None else Decision(outcome, str(msg), {}, []))
         if r.status_code == 409:
             raise Conflict(msg)
+        if r.status_code == 422 and expect is not None:
+            # a bound request was checked here before sending: a server that refuses its form does not
+            # take context and nonce (0.1.4 and earlier) - no bound decision, fail closed
+            raise Unavailable(f"grundwerk: the server did not accept the bound request ({msg}) - "
+                              f"context and nonce need Grundwerk 0.1.5 or later")
         if r.status_code in (400, 404, 422):
             raise ValueError(msg)
         e = Unavailable(f"grundwerk: {msg}")
