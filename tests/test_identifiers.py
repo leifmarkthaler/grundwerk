@@ -14,10 +14,11 @@ import pytest
 
 import legacy
 from conftest import POLICY
+import grundwerk
 from grundwerk import Authority, Policy, RedisStore, Scope
 from grundwerk.nodes import Registry, validate_descriptors
 
-SRC = os.path.join(os.path.dirname(__file__), "..", "src", "grundwerk")
+SRC = os.path.dirname(grundwerk.__file__)        # the package under test - a checkout or an installed wheel
 
 
 def gpu(**kw):
@@ -353,13 +354,15 @@ def _guard(tree):
 
 
 def test_defect_no_dollar_anchored_match_and_no_isalnum_in_the_source():
-    hits = []
+    hits, scanned = [], 0
     for root, _, files in os.walk(SRC):
         for name in files:
             if name.endswith(".py"):
                 path = os.path.join(root, name)
+                scanned += 1
                 with open(path) as f:
                     hits += [f"{os.path.relpath(path, SRC)}:{line} {what}" for line, what in _guard(ast.parse(f.read()))]
+    assert scanned >= 15 and os.path.exists(os.path.join(SRC, "nodes.py")), (SRC, scanned)
     assert hits == []
 
 
