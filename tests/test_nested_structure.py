@@ -113,6 +113,22 @@ STATUSES = (200, 401, 403, 503)
 KINDS = ("sync", "async")
 
 
+_STATUS_OUTCOME = {200: None, 401: "unauthenticated", 403: "denied", 503: "unavailable"}
+
+
+def _for_status(body, status, path=()):
+    """A decision whose outcome agrees with the status (0.1.7, OUT-F3) - so that the nested defect, not
+    the status, is what an evidence case refuses. A 401's decision names no principal, unless the
+    case is about the principal."""
+    outcome = _STATUS_OUTCOME[status]
+    if outcome is None:
+        return body
+    b = {**copy.deepcopy(body), "outcome": outcome}
+    if outcome == "unauthenticated" and (not path or path[0] != "principal"):
+        b["principal"] = None
+    return _rehash(b)
+
+
 def _assert_fails_closed(kind, status, body, bound):
     expected = NotAuthorized if status in (401, 403) else Unavailable
     with pytest.raises(expected) as caught:
@@ -128,14 +144,14 @@ def _assert_fails_closed(kind, status, body, bound):
 @pytest.mark.parametrize("status", STATUSES)
 @pytest.mark.parametrize("name,path,value", NESTED, ids=[c[0] for c in NESTED])
 def test_defect_nested_structure_unbound(name, path, value, status, kind):
-    _assert_fails_closed(kind, status, _set(FULL, path, value), bound=False)
+    _assert_fails_closed(kind, status, _for_status(_set(FULL, path, value), status, path), bound=False)
 
 
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("status", STATUSES)
 @pytest.mark.parametrize("name,path,value", NESTED, ids=[c[0] for c in NESTED])
 def test_defect_nested_structure_bound(name, path, value, status, kind):
-    _assert_fails_closed(kind, status, _set(FULL, path, value), bound=True)
+    _assert_fails_closed(kind, status, _for_status(_set(FULL, path, value), status, path), bound=True)
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -144,7 +160,7 @@ def test_defect_nested_structure_bound(name, path, value, status, kind):
                                          ("principal", 7), ("requester", "svc_1"), ("requester", [])])
 def test_wrong_container_for_a_nested_structure(field, value, status, kind):
     """The outer container type was checked from c96f4b0 on - kept."""
-    _assert_fails_closed(kind, status, _set(FULL, (field,), value), bound=False)
+    _assert_fails_closed(kind, status, _for_status(_set(FULL, (field,), value), status, (field,)), bound=False)
 
 
 # ------------------------------------------------------------------ the second auditor's matrix (client_contract.py)
@@ -221,21 +237,32 @@ def test_contract_matrix_controls(case, status, kind):
 # ------------------------------------------------------------------ legitimate decisions stay accepted
 
 ALL_VALID = [(f"{ver} {v['name']}", v["body"]) for ver in ("v2", "v3", "v4") for v in _vectors(ver)]
+# hash examples no server has emitted: an allowed decision without principal or store, unauthenticated
+# ones without a store identity - they verify (hashing is unchanged) but the client refuses them (0.1.7,
+# OUT-F2): test_answer_bounds.test_defect_synthetic_vectors_refused_by_the_client_still_verify
+SYNTHETIC = ("v2 a field this version does not know", "v2 unauthenticated, nulls",
+             "v3 unauthenticated, nulls, zero time")
+LEGITIMATE = [(n, b) for n, b in ALL_VALID if n not in SYNTHETIC]
+assert len(LEGITIMATE) == len(ALL_VALID) - len(SYNTHETIC)
 
 
 @pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("name,body", ALL_VALID, ids=[n for n, _ in ALL_VALID])
+@pytest.mark.parametrize("name,body", LEGITIMATE, ids=[n for n, _ in LEGITIMATE])
 def test_kept_every_published_vector_is_accepted(name, body, kind):
-    """v2, v3 and v4 decisions as 0.1.4 and 0.1.5 servers emit them - store, principal and requester
-    absent, null or complete, matched_grants empty or not - none is refused."""
+    """v2, v3 and v4 decisions as servers emit them - store, principal and requester absent, null or
+    complete where the outcome allows, matched_grants empty or not - none is refused (all but the
+    three synthetic hash examples)."""
     d = _decide(kind, 200, body)
     assert d.outcome == body["outcome"] and d.store == body.get("store") and d.principal == body.get("principal")
 
 
+_EVIDENCE = [(n, b, s) for n, b in LEGITIMATE for s, o in _STATUS_OUTCOME.items() if o == b["outcome"]]
+
+
 @pytest.mark.parametrize("kind", KINDS)
-@pytest.mark.parametrize("status", (401, 403, 503))
-@pytest.mark.parametrize("name,body", ALL_VALID, ids=[n for n, _ in ALL_VALID])
+@pytest.mark.parametrize("name,body,status", _EVIDENCE, ids=[f"{n} {s}" for n, _, s in _EVIDENCE])
 def test_every_published_vector_is_kept_as_evidence(name, body, status, kind):
+    """Under the status its outcome belongs to (401 unauthenticated, 403 denied, 503 unavailable)."""
     expected = NotAuthorized if status in (401, 403) else Unavailable
     with pytest.raises(expected) as caught:
         _decide(kind, status, body)
@@ -244,16 +271,19 @@ def test_every_published_vector_is_kept_as_evidence(name, body, status, kind):
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_kept_optional_structures_and_unknown_fields(kind):
-    """Absent or null store/principal/requester, an empty matched_grants and fields a newer server
-    adds inside the nested objects are all accepted."""
+    """Absent or null store/principal/requester where the outcome allows it, an empty
+    requester.matched_grants and fields a newer server adds inside the nested objects are accepted."""
     b = copy.deepcopy(FULL)
     b["store"]["shard"] = "a"
     b["principal"]["display"] = "Alice"
     b["requester"]["principal"]["note"] = 1
     b["requester"]["matched_grants"] = []
-    for body in (b, {**b, "store": None, "principal": None, "requester": None},
-                 {k: v for k, v in b.items() if k not in ("store", "principal", "requester")}):
+    for body in (b, {**b, "requester": None}, {k: v for k, v in b.items() if k != "requester"}):
         assert _decide(kind, 200, _rehash(body)).outcome == FULL["outcome"]
+    u = {**b, "outcome": "unavailable", "matched_grants": [], "matched_roles": []}
+    for body in ({**u, "store": None, "principal": None, "requester": None},
+                 {k: v for k, v in u.items() if k not in ("store", "principal", "requester")}):
+        assert _decide(kind, 200, _rehash(body)).outcome == "unavailable"
 
 
 # ------------------------------------------------------------------ revision tracking

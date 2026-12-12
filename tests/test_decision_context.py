@@ -514,7 +514,10 @@ def test_defect_the_client_accepts_only_a_bound_answer(world, async_, status):
     import httpx2
     ClientNotAuthorized = NotAuthorized
     cases = _cases(world)
-    for name, body in list(cases.items()) + [("valid", _answer(world))]:
+    # valid evidence is a decision whose outcome belongs to the status (0.1.7, OUT-F3)
+    valid = {200: {}, 401: {"outcome": "unauthenticated", "principal": None}, 403: {"outcome": "denied"},
+             503: {"outcome": "unavailable"}}[status]
+    for name, body in list(cases.items()) + [("valid", _answer(world, **valid))]:
         payload = body if status == 200 else {"error": "refused", "decision": body}
 
         def handler(request, payload=payload):
@@ -548,6 +551,9 @@ def test_defect_the_client_accepts_only_a_bound_answer(world, async_, status):
 def test_kept_an_unbound_request_behaves_as_before(world):
     import httpx2
     body = {"outcome": "allowed", "reason": "granted", "scope": {"namespace": "ns-a"}, "roles_asked": ["test.runner"],
+            "principal": {"authority_id": "aut_1", "id": "hum_1", "kind": "human"},
+            "store": {"authority_id": "aut_1", "store_id": "sto_1", "generation": "gen_1", "revision": 3},
+            "matched_grants": ["grt_1"], "matched_roles": ["test.runner"],
             "decision_hash": "sha256:" + "0" * 64}
     c = _stub(lambda r: httpx2.Response(200, json=body))
     d = c.decide("gwt.x.y", NS, {"test.runner"})

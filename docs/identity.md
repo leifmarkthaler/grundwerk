@@ -247,14 +247,41 @@ as the bound decision asked for: a valid v4 hash, the context canonically equal,
 otherwise `Unavailable` (also when the server is older than 0.1.5). Decisions attached to errors are
 checked the same way; one that fails is replaced by a placeholder (`evidence rejected: ...`).
 
-What the client checks in an answer (0.1.6; malformed is always `Unavailable`, never another exception,
-and never reaches the client's state):
+What the client checks in an answer (0.1.6, 0.1.7; malformed is always `Unavailable`, never another
+exception, and never reaches the client's state):
+
+- **Every answer is bounded** before it is parsed: at most `max_response_bytes` (16 MiB by default,
+  `Client(..., max_response_bytes=...)`) are read - reading stops once over it - and it is nested at
+  most 32 deep, checked by a linear scan before any JSON parser runs (a depth error from the parser is
+  caught as well). Over the size: `Unavailable` whatever the status (the answer was never read whole).
+  A complete but malformed body - too deep, invalid JSON - is `Unavailable` on success and 503, and
+  keeps its type on 401/403 (`NotAuthorized` with the placeholder decision). Real answers are far
+  inside both limits; `export` and `log` of a large authority are the largest.
 
 - **Decisions** - their structure, including the nested objects when present: `store` with
   `authority_id`, `store_id`, `generation` (strings) and `revision` (an integer - never a boolean, never
   converted); `principal` with `authority_id`, `id`, `kind`; `requester` with such a `principal` and
-  `matched_grants` (a list of strings, possibly empty). Each may be absent or `null` where the outcome
-  has none. Fields a newer server adds are allowed, at every level.
+  `matched_grants` (a list of strings, possibly empty). Fields a newer server adds are allowed, at every
+  level.
+- **What each outcome carries** (0.1.7) - what every server since 0.1.0 emits, required for every hash
+  version:
+
+  | Outcome | Must carry |
+  |---|---|
+  | `allowed` | `principal`, `store`, non-empty `matched_grants` and `matched_roles` |
+  | `denied` | `principal`, `store` |
+  | `unauthenticated` | `store`; **no** `principal` |
+  | `unavailable` | nothing (a local `check` whose store failed has no store identity) |
+
+  Three published hash examples break these rules (an `allowed` one without principal or store, two
+  `unauthenticated` ones without a store identity): they still verify - hashing is unchanged - but the
+  client refuses them; no server has emitted such decisions. A 200 answer with the outcome
+  `unavailable` (the server sends that as a 503) is accepted: it allows nothing.
+- **Evidence agrees with its status** (0.1.7): a decision attached to a 401 must be `unauthenticated`,
+  to a 403 `denied`, to a 503 `unavailable` - as the server attaches them, also for requester refusals
+  (401 for a requester that does not authenticate, 403 for one without the decider role). Otherwise
+  it is the placeholder; the exception keeps its type. Errors without a decision (a missing
+  credential, an invalid enrollment code, a store failure) carry none.
 - **`whoami`** - it identifies someone, so fully: `null`, or a principal record with every key present -
   `id`, `kind`, `label`, `status` (strings), `namespace` (a string or `null`; a missing one is not an
   unscoped identity), `created_at` (a number); `authority_id` optional (0.1.x servers do not send it).

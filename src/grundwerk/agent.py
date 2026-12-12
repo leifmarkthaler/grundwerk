@@ -42,22 +42,58 @@ def _client(url: str, ca_path: str, token: Optional[str] = None) -> httpx2.Clien
     return httpx2.Client(base_url=url, verify=ctx, headers=headers, timeout=httpx2.Timeout(10.0, connect=3.0))
 
 
-def _check(r) -> Dict:
-    """The controller's answer, strictly parsed and an object - a malformed one is an AgentError,
-    never another exception, and nothing of it is written (GW-015-GPT-01, applied to the agent)."""
+MAX_ANSWER_BYTES = 1024 * 1024      # the controller's answers to a node are small
+MAX_ANSWER_NESTING = 32
+
+
+class _Answer:
+    __slots__ = ("status_code", "content")
+
+    def __init__(self, status_code: int, content: bytes):
+        self.status_code, self.content = status_code, content
+
+
+def _request(c: httpx2.Client, method: str, path: str, **kw) -> _Answer:
+    """The controller's answer, read up to MAX_ANSWER_BYTES - reading stops once over it (AgentError)."""
+    r = c.send(c.build_request(method, path, **kw), stream=True)
+    try:
+        try:
+            declared = int(r.headers.get("content-length", "0"))
+        except ValueError:
+            declared = 0
+        if declared > MAX_ANSWER_BYTES:
+            raise AgentError(f"controller answer larger than {MAX_ANSWER_BYTES} bytes")
+        data = bytearray()
+        for chunk in r.iter_bytes():
+            data += chunk
+            if len(data) > MAX_ANSWER_BYTES:
+                raise AgentError(f"controller answer larger than {MAX_ANSWER_BYTES} bytes")
+        return _Answer(r.status_code, bytes(data))
+    finally:
+        r.close()
+
+
+def _parse(content: bytes):
+    """Bounded and strict: the linear nesting scan, then strict_loads (ValueError; RecursionError too)."""
     from . import hashing
+    return hashing.bounded_loads(content, MAX_ANSWER_NESTING)
+
+
+def _check(r) -> Dict:
+    """The controller's answer, bounded, strictly parsed and an object - a malformed one is an
+    AgentError, never another exception, and nothing of it is written (GW-015-GPT-01, OUT-F1)."""
     if r.status_code >= 400:
         try:
-            body = hashing.strict_loads(r.content)
+            body = _parse(r.content)
             msg = body.get("error") if isinstance(body, dict) else None
-        except ValueError:
+        except (ValueError, RecursionError):
             msg = None
         raise AgentError(f"controller answered {r.status_code}: {msg if isinstance(msg, str) else 'no error text'}")
     if not r.content:
         return {}
     try:
-        body = hashing.strict_loads(r.content)
-    except ValueError as e:
+        body = _parse(r.content)
+    except (ValueError, RecursionError) as e:
         raise AgentError(f"controller answered malformed JSON ({e})") from None
     if not isinstance(body, dict):
         raise AgentError("controller answered something other than an object")
@@ -184,8 +220,9 @@ class Agent:
             with open(resources) as f:
                 _write(self._path("resources.json"), f.read(), 0o644)
         with _client(bundle["url"], self._path("ca.pem")) as c:
-            out = _strings(_check(c.post("/v1/nodes/enroll", json={"code": bundle["code"], "label": label,
-                                                                  "descriptors": self.resources()})),
+            out = _strings(_check(_request(c, "POST", "/v1/nodes/enroll",
+                                           json={"code": bundle["code"], "label": label,
+                                                 "descriptors": self.resources()})),
                            "token", "node", "authority_id")
         _write(self._path("token"), out["token"])
         _write(self._path("node.json"), json.dumps({"url": bundle["url"], "node": out["node"],
@@ -197,14 +234,14 @@ class Agent:
         st = self.state()
         sent = 0
         with _client(st["url"], self._path("ca.pem"), self.token()) as c:
-            _check(c.put("/v1/nodes/self/resources", json={"descriptors": self.resources()}))
-            session = _strings(_check(c.post("/v1/nodes/self/session", json={"interval_s": interval_s})),
+            _check(_request(c, "PUT", "/v1/nodes/self/resources", json={"descriptors": self.resources()}))
+            session = _strings(_check(_request(c, "POST", "/v1/nodes/self/session", json={"interval_s": interval_s})),
                                "session")["session"]
             seq = 0
             while True:
                 seq += 1
-                _check(c.post("/v1/nodes/self/heartbeat", json={"session": session, "seq": seq,
-                                                                "values": host_facts(self.dir)}))
+                _check(_request(c, "POST", "/v1/nodes/self/heartbeat",
+                                json={"session": session, "seq": seq, "values": host_facts(self.dir)}))
                 sent += 1
                 if once or (beats is not None and sent >= beats):
                     return {"node": st["node"], "heartbeats": sent}
@@ -217,12 +254,12 @@ class Agent:
         pending = self._path("token.new")
         if not os.path.exists(pending):
             with _client(st["url"], self._path("ca.pem"), self.token()) as c:
-                out = _strings(_check(c.post("/v1/nodes/self/rotate")), "token")
+                out = _strings(_check(_request(c, "POST", "/v1/nodes/self/rotate")), "token")
             _write(pending, out["token"])
         with open(pending) as f:
             new = f.read().strip()
         with _client(st["url"], self._path("ca.pem"), new) as c:
-            r = c.post("/v1/nodes/self/rotate/confirm")
+            r = _request(c, "POST", "/v1/nodes/self/rotate/confirm")
         if r.status_code == 401 and _restart:
             # the pending credential is no longer valid (its grace expired, or a newer rotation
             # replaced it) - it was never confirmed, so the current one still works: start over with

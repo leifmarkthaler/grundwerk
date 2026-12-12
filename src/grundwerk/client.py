@@ -19,6 +19,9 @@
 - **Rollback detection**: the client remembers the highest revision it has seen per (store_id,
   generation); a decision naming a lower revision in the same generation means the store was rolled
   back (a restore or failover without a new generation) - RollbackDetected, not a decision to act on.
+- **Answers are bounded** (0.1.7): at most `max_response_bytes` (16 MiB by default) are read - reading
+  stops once over it - and nested at most MAX_RESPONSE_NESTING (32) deep, checked by a linear scan
+  before any JSON parser runs. Over either: Unavailable, never another exception.
 - The caller's token goes in the Authorization header; a judged credential only in a request body."""
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Union
@@ -30,6 +33,8 @@ from .scope import Scope
 from .store import Unavailable
 
 DEFAULT_TIMEOUT = httpx2.Timeout(10.0, connect=3.0)
+DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024      # export and log of a large authority are the big answers
+MAX_RESPONSE_NESTING = 32                          # real answers are at most about 6 deep
 
 
 class Conflict(ValueError):
@@ -40,16 +45,37 @@ class RollbackDetected(Unavailable):
     """A decision from an older state of the same store generation - the store was rolled back."""
 
 
+class _Answer:
+    """A response read within the size bound: its status and the bytes read."""
+    __slots__ = ("status_code", "content")
+
+    def __init__(self, status_code: int, content: bytes):
+        self.status_code, self.content = status_code, content
+
+
+class _TooLarge(Exception):
+    pass
+
+
+def _declared_too_large(r, limit: int) -> bool:
+    try:
+        return int(r.headers.get("content-length", "0")) > limit
+    except ValueError:
+        return False
+
+
 def _json(r) -> Any:
+    """Bounded and strict (ValueError): the linear nesting scan first, then strict_loads; a
+    RecursionError is a ValueError too."""
     from . import hashing
-    return hashing.strict_loads(r.content)
+    return hashing.bounded_loads(r.content, MAX_RESPONSE_NESTING)
 
 
 def _error_text(r) -> str:
     try:
         body = _json(r) if r.content else {}
         return str(body.get("error", "not found")) if isinstance(body, dict) else "not found"
-    except ValueError:
+    except (ValueError, RecursionError):
         return "not found"
 
 
@@ -60,7 +86,7 @@ def _body(r) -> Any:
         return None
     try:
         return _json(r)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise Unavailable(f"grundwerk: malformed response ({e})") from None
 
 
@@ -210,6 +236,30 @@ def _malformed(d: Any) -> Optional[str]:
             return f"{name} not a string"
     if "at" in d and (isinstance(d["at"], bool) or not isinstance(d["at"], (int, float))):
         return "at not a number"
+    return _outcome_problem(d)
+
+
+def _outcome_problem(d: Dict) -> Optional[str]:
+    """What each outcome must carry (OUT-F2) - what every server since 0.1.0 emits, for every hash
+    version: allowed - a principal, a store identity, the matched grants and roles; denied - a principal
+    and a store identity; unauthenticated - a store identity and no principal; unavailable - nothing
+    required (a local check whose store failed has no store identity)."""
+    outcome = d["outcome"]
+    if outcome in ("allowed", "denied"):
+        article = "an" if outcome == "allowed" else "a"
+        if d.get("principal") is None:
+            return f"{article} {outcome} decision without a principal"
+        if d.get("store") is None:
+            return f"{article} {outcome} decision without a store identity"
+    if outcome == "allowed":
+        for name in ("matched_grants", "matched_roles"):
+            if not d.get(name):
+                return f"an allowed decision without {name}"
+    if outcome == "unauthenticated":
+        if d.get("principal") is not None:
+            return "an unauthenticated decision naming a principal"
+        if d.get("store") is None:
+            return "an unauthenticated decision without a store identity"
     return None
 
 
@@ -243,6 +293,8 @@ def _evidence(d: Any, expect, outcome: str) -> Optional[Decision]:
     why = _malformed(d) if expect is None else _unbound(d, expect)
     if why is not None and expect is None:
         return Decision(outcome, f"evidence rejected: not a decision ({why})", {}, [])
+    if why is None and d["outcome"] != outcome:     # OUT-F3: 401 unauthenticated, 403 denied, 503 unavailable
+        why = f"outcome {d['outcome']} does not match the HTTP status (expected {outcome})"
     if why is None:
         return _decision(d)
     return Decision(outcome, f"evidence rejected: {why}", {}, [])
@@ -258,7 +310,11 @@ class _Core:
     """Configuration, error mapping and rollback tracking shared by both clients."""
 
     def __init__(self, token: str, socket: Optional[str] = None, url: Optional[str] = None,
-                 verify: Any = True, timeout: Any = DEFAULT_TIMEOUT):
+                 verify: Any = True, timeout: Any = DEFAULT_TIMEOUT,
+                 max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES):
+        if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or max_response_bytes < 1:
+            raise ValueError("max_response_bytes: a positive integer")
+        self.max_response_bytes = max_response_bytes
         if bool(socket) == bool(url):
             raise ValueError("give either socket (local) or url (remote, https)")
         if url and not url.startswith("https://"):
@@ -285,7 +341,7 @@ class _Core:
             raise NotFound(_error_text(r))
         try:
             body = _json(r)
-        except ValueError:
+        except (ValueError, RecursionError):
             body = None
         if not isinstance(body, dict):                 # malformed: still a refusal or a failure, never a pass
             body = {"error": f"HTTP {r.status_code} (malformed response)"}
@@ -358,8 +414,8 @@ class Client(_Core):
     """Synchronous client."""
 
     def __init__(self, token: str, socket: Optional[str] = None, url: Optional[str] = None, verify: Any = True,
-                 timeout: Any = DEFAULT_TIMEOUT):
-        super().__init__(token, socket, url, verify, timeout)
+                 timeout: Any = DEFAULT_TIMEOUT, max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES):
+        super().__init__(token, socket, url, verify, timeout, max_response_bytes)
         transport = httpx2.HTTPTransport(uds=socket) if socket else httpx2.HTTPTransport(verify=self._transport_verify)
         self._http = httpx2.Client(base_url=self.base_url, transport=transport, timeout=timeout)
 
@@ -372,11 +428,30 @@ class Client(_Core):
     def __exit__(self, *exc):
         self.close()
 
+    def _read(self, method: str, path: str, auth: bool, **kw) -> _Answer:
+        """The response, read up to max_response_bytes - reading stops once over it (Unavailable)."""
+        limit = self.max_response_bytes
+        req = self._http.build_request(method, path, headers=self._headers() if auth else {}, **kw)
+        r = self._http.send(req, stream=True)
+        try:
+            if _declared_too_large(r, limit):
+                raise _TooLarge
+            data = bytearray()
+            for chunk in r.iter_bytes():
+                data += chunk
+                if len(data) > limit:
+                    raise _TooLarge
+            return _Answer(r.status_code, bytes(data))
+        finally:
+            r.close()
+
     def _call(self, method: str, path: str, auth: bool = True, expect=None, **kw) -> Any:
         try:
-            r = self._http.request(method, path, headers=self._headers() if auth else {}, **kw)
+            r = self._read(method, path, auth, **kw)
         except httpx2.HTTPError as e:
             raise Unavailable(f"grundwerk unreachable: {type(e).__name__}: {e}") from e
+        except _TooLarge:
+            raise Unavailable(f"grundwerk: answer larger than {self.max_response_bytes} bytes") from None
         self._raise(r, expect)
         return _body(r)
 
@@ -481,8 +556,8 @@ class AsyncClient(_Core):
     """Asynchronous client - the same methods, awaited."""
 
     def __init__(self, token: str, socket: Optional[str] = None, url: Optional[str] = None, verify: Any = True,
-                 timeout: Any = DEFAULT_TIMEOUT):
-        super().__init__(token, socket, url, verify, timeout)
+                 timeout: Any = DEFAULT_TIMEOUT, max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES):
+        super().__init__(token, socket, url, verify, timeout, max_response_bytes)
         transport = (httpx2.AsyncHTTPTransport(uds=socket) if socket
                      else httpx2.AsyncHTTPTransport(verify=self._transport_verify))
         self._http = httpx2.AsyncClient(base_url=self.base_url, transport=transport, timeout=timeout)
@@ -496,11 +571,29 @@ class AsyncClient(_Core):
     async def __aexit__(self, *exc):
         await self.aclose()
 
+    async def _read(self, method: str, path: str, auth: bool, **kw) -> _Answer:
+        limit = self.max_response_bytes
+        req = self._http.build_request(method, path, headers=self._headers() if auth else {}, **kw)
+        r = await self._http.send(req, stream=True)
+        try:
+            if _declared_too_large(r, limit):
+                raise _TooLarge
+            data = bytearray()
+            async for chunk in r.aiter_bytes():
+                data += chunk
+                if len(data) > limit:
+                    raise _TooLarge
+            return _Answer(r.status_code, bytes(data))
+        finally:
+            await r.aclose()
+
     async def _call(self, method: str, path: str, auth: bool = True, expect=None, **kw) -> Any:
         try:
-            r = await self._http.request(method, path, headers=self._headers() if auth else {}, **kw)
+            r = await self._read(method, path, auth, **kw)
         except httpx2.HTTPError as e:
             raise Unavailable(f"grundwerk unreachable: {type(e).__name__}: {e}") from e
+        except _TooLarge:
+            raise Unavailable(f"grundwerk: answer larger than {self.max_response_bytes} bytes") from None
         self._raise(r, expect)
         return _body(r)
 

@@ -75,31 +75,7 @@ class DecisionRequest(Strict):
 MAX_REQUEST_NESTING = 8
 
 
-def _scan_nesting(raw: bytes, limit: int) -> Tuple[bool, int]:
-    """(bracket depth of `raw` stays within `limit`, bytes examined). One pass over the bytes, each
-    looked at once, constant extra space; any byte sequence - malformed JSON, unterminated strings,
-    runs of backslashes or quotes, bytes that are not UTF-8 - takes time linear in its length. Strings
-    are skipped (a backslash escapes the next byte); brackets outside strings are counted. It judges
-    only the depth: validity is the strict parser's job."""
-    depth, in_string, escaped, examined = 0, False, False, 0
-    for b in raw:
-        examined += 1
-        if in_string:
-            if escaped:
-                escaped = False
-            elif b == 0x5C:                  # backslash
-                escaped = True
-            elif b == 0x22:                  # quote
-                in_string = False
-        elif b == 0x22:
-            in_string = True
-        elif b == 0x5B or b == 0x7B:         # [ {
-            depth += 1
-            if depth > limit:
-                return False, examined
-        elif b == 0x5D or b == 0x7D:         # ] }
-            depth -= 1
-    return True, examined
+_scan_nesting = hashing.scan_nesting      # shared with the clients and the node agent (0.1.7)
 
 
 def _nesting_within(raw: bytes, limit: int) -> bool:

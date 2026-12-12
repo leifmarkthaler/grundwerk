@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import json
 import re
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Tuple
 
 
 def canonical(value: Any) -> bytes:
@@ -239,3 +239,44 @@ def strict_loads(data) -> Any:
     if isinstance(data, (bytes, bytearray)):
         data = bytes(data).decode("utf-8")
     return json.loads(data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant, parse_float=_finite)
+
+
+def scan_nesting(raw: bytes, limit: int) -> Tuple[bool, int]:
+    """(bracket depth of `raw` stays within `limit`, bytes examined). One pass over the bytes, each
+    looked at once, constant extra space; any byte sequence - malformed JSON, unterminated strings,
+    runs of backslashes or quotes, bytes that are not UTF-8 - takes time linear in its length. Strings
+    are skipped (a backslash escapes the next byte); brackets outside strings are counted. It judges
+    only the depth: validity is the strict parser's job. Used by the server for requests and by the
+    clients and the node agent for answers, before any JSON parser runs."""
+    depth, in_string, escaped, examined = 0, False, False, 0
+    for b in raw:
+        examined += 1
+        if in_string:
+            if escaped:
+                escaped = False
+            elif b == 0x5C:                  # backslash
+                escaped = True
+            elif b == 0x22:                  # quote
+                in_string = False
+        elif b == 0x22:
+            in_string = True
+        elif b == 0x5B or b == 0x7B:         # [ {
+            depth += 1
+            if depth > limit:
+                return False, examined
+        elif b == 0x5D or b == 0x7D:         # ] }
+            depth -= 1
+    return True, examined
+
+
+def bounded_loads(raw, limit: int) -> Any:
+    """strict_loads after the linear nesting scan: deeper than `limit` is a ValueError before any parser
+    runs; a RecursionError the parser might still raise is a ValueError too (second line of defence)."""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", "surrogatepass")
+    if not scan_nesting(bytes(raw), limit)[0]:
+        raise ValueError(f"nested deeper than {limit}")
+    try:
+        return strict_loads(raw)
+    except RecursionError:
+        raise ValueError(f"nested too deeply to parse") from None

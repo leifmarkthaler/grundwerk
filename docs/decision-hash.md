@@ -120,8 +120,8 @@ JCS(context sent) == JCS(context in the decision)     and     nonce sent == nonc
 
 The grundwerk client does this for you: every answer must first have a decision's structure (the
 required fields `outcome` - one of the four -, `reason`, `scope`, `roles_asked`, and the known fields
-with their types, including inside `store`, `principal` and `requester` - see
-[the client](identity.md#the-client)); v4 hashes are not signatures, so a correctly hashed body is not yet a decision.
+with their types, including inside `store`, `principal` and `requester`, and what each outcome must
+carry - see [the client](identity.md#the-client)); v4 hashes are not signatures, so a correctly hashed body is not yet a decision.
 When you pass `context` and/or `nonce`, `decide` accepts an answer only if it carries a valid v4 hash, the canonically equal context and the identical nonce -
 otherwise it raises `Unavailable`, never returning an unbound decision. Evidence attached to errors is
 checked the same way: the decision in a 401/403 (`NotAuthorized.decision`) or a 503
@@ -186,7 +186,8 @@ Denied, unauthenticated and unavailable decisions are hashed and verified exactl
 
 ## Parsing: one meaning for every reader
 
-The grundwerk client parses responses strictly (`grundwerk.hashing.strict_loads`): duplicate keys, numbers that overflow a double (`1e400`),
+The grundwerk client parses responses strictly (`grundwerk.hashing.strict_loads`, after a linear
+nesting scan - at most 32 levels - and within a size cap, `hashing.bounded_loads`): duplicate keys, numbers that overflow a double (`1e400`),
 `NaN`, `Infinity` and invalid UTF-8 are refused - a decision must not mean one thing to one JSON parser
 and another to the next. A malformed answer is `Unavailable`, never a decision. Do the same when you
 read a kept decision back.

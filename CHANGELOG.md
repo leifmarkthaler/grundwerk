@@ -1,6 +1,31 @@
 # Changelog
 
-## 0.1.6 - unreleased
+## 0.1.7 - unreleased
+
+Client and agent hardening after an outside review of 0.1.6, under the 0.1.x freeze (criteria GW-C1 to
+GW-C8 unchanged). Nothing changes on the server's side: the v4 hash contract, the context and nonce
+bounds, policy evaluation, the store schema and the decisions the server emits are as in 0.1.6.
+
+- **OUT-F1: bounded parsing of every answer.** A deeply nested answer (100,000 levels) raised
+  `RecursionError` in `decide`, `whoami`, `principals` and in the node agent. Now every answer is read
+  within a size cap - 16 MiB by default in the clients (`max_response_bytes`), 1 MiB in the agent;
+  reading stops once over it - and nested at most 32 deep, checked by a linear scan before any JSON
+  parser runs, with the parser's depth error caught as a second line of defence. Malformed: `Unavailable`
+  in the clients (`NotAuthorized` keeps its type for a complete 401/403 body, with the placeholder),
+  `AgentError` in the agent, which then writes nothing. The scan is the server's, now shared
+  (`hashing.scan_nesting`, `hashing.bounded_loads`).
+- **OUT-F2: outcome-specific fields.** A correctly hashed `allowed` decision without principal and
+  store was accepted, and revision tracking skipped. Now: `allowed` must carry a principal, a store
+  identity and non-empty matched grants and roles; `denied` a principal and a store identity;
+  `unauthenticated` a store identity and no principal; `unavailable` nothing. For every hash version -
+  every server since 0.1.0 emits these. Three synthetic hash examples (v2 "a field this version does not
+  know", v2 "unauthenticated, nulls", v3 "unauthenticated, nulls, zero time") still verify but are
+  refused by the client. A 200 with `unavailable` stays accepted (documented).
+- **OUT-F3: evidence agrees with the status.** A 403 carrying a valid `allowed` decision kept it as
+  evidence. Now a decision attached to a 401 must be `unauthenticated`, to a 403 `denied`, to a 503
+  `unavailable` - otherwise the `evidence rejected` placeholder; the exception keeps its type.
+
+## 0.1.6 - 2026-12-12
 
 A defect fix under the 0.1.x freeze, judged against the same criteria (GW-C1 to GW-C8). **0.1.5 is
 affected; use 0.1.6.**
@@ -68,7 +93,7 @@ freeze (criteria GW-C1 to GW-C8; design: docs/decision-context-0.1.5.md). Specif
 - Fixed v4 vectors (valid and invalid), computed without grundwerk and checked in Node.
 - Unchanged: the store schema, policy, principal and descriptor digests, backups, identities.
 
-## 0.1.4 - unreleased
+## 0.1.4 - 2026-12-12
 
 Identifier validation (a maintenance release under the 0.1.x feature freeze; auditor review of
 2026-12-12, criteria I1, I4-I8). Machine identifiers have a strict ASCII syntax checked to their end;
