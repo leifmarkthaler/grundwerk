@@ -138,7 +138,9 @@ migration, never a silent widening.
   refused on open; a migration holds the store (other writes refused, decisions continue), takes an
   archive and verifies it (full, else live), then runs its steps one transaction each - resumable.
 - **`grundwerk doctor`**: data directory permissions, Redis reachability and persistence settings,
-  AOF status, schema, migration and recovery state, the last backup's age. Reads only; exit 0 / 1 / 2.
+  AOF status, schema, migration and recovery state, the last backup's age, and (since 0.1.4) the
+  compatibility scan: identifiers and names stored before 0.1.4 that would be refused as new input
+  ([identifiers and names](identifiers.md)). Reads only; exit 0 / 1 / 2.
 
 ## What is not guaranteed
 

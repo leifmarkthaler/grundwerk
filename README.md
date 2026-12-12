@@ -36,9 +36,10 @@ grundwerk --data-dir ~/.grundwerk init    # needs redis-server on the PATH
 grundwerk --data-dir ~/.grundwerk serve
 ```
 
-Documentation: [identity and the service](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.3/docs/identity.md) · [nodes](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.3/docs/nodes.md) ·
-[the decision hash](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.3/docs/decision-hash.md) ·
-[changelog](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.3/CHANGELOG.md)
+Documentation: [identity and the service](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/docs/identity.md) · [nodes](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/docs/nodes.md) ·
+[the decision hash](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/docs/decision-hash.md) ·
+[identifiers and names](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/docs/identifiers.md) ·
+[changelog](https://github.com/leifmarkthaler/grundwerk/blob/v0.1.4/CHANGELOG.md)
 
 ### Scope
 

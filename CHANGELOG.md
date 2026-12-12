@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.4 - unreleased
+
+Identifier validation (a maintenance release under the 0.1.x feature freeze; auditor review of
+2026-12-12, criteria I1, I4-I8). Machine identifiers have a strict ASCII syntax checked to their end;
+human-readable names are Unicode. Nothing stored is renamed, normalized or rewritten.
+[docs/identifiers.md](docs/identifiers.md)
+
+- **Node identifiers (K1):** enrollment labels and descriptor values are checked to their end
+  (`fullmatch`): `"gpu-a\n"` was accepted, since `$` with `match()` also matches before a final newline.
+- **Policy domains (K2):** a domain registered from now on is `(?=.*[a-z0-9])[a-z0-9-]+` -
+  `isalnum()` accepted letters and digits of every script (`café`, `gleitzеit` with a Cyrillic `е`,
+  `app١`). A domain a store already holds still loads (`Policy.load`), with the same digest and
+  decisions.
+- **Names (K3):** group names and principal labels are stored in NFC and refuse the categories Cc, Cf
+  (including the bidirectional controls and both zero-width joiners - a documented limitation), Cs,
+  Co, Cn, Zl, Zp, and leading or trailing whitespace - on every path that creates a principal
+  (including bootstrap, provisioning and enrollment) and in `rename_principal`. Length limits (100 for
+  group names, 200 for labels) now hold in the Python API too, after normalization. A group whose
+  name equals an existing one in NFC is refused, naming it - checked in the creating transaction, so
+  concurrent equivalent names give one group.
+- **`grundwerk doctor`** reports, read-only, what a store written before 0.1.4 holds that would be
+  refused as new input: non-ASCII domains, node identifiers not plain to their end, names with refused
+  characters or not in NFC, and NFC collisions of group names.
+- A test parses the source and fails on `match()` with a `$`-anchored pattern and on `isalnum()`.
+- Unchanged: decision hashes (v2 and v3) and their vectors, policy, principal and descriptor digests,
+  the store schema, backups, authority and store identity.
+
 ## 0.1.3 - 2026-12-12
 
 - **License: MIT** (was Apache-2.0). Releases up to and including 0.1.2 were published under
