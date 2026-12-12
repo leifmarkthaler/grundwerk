@@ -105,9 +105,16 @@ def _no_constant(name):
     raise ValueError(f"{name} is not JSON")
 
 
+def _finite(text):
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"number {text[:40]} overflows a double")      # 1e400 would become infinity
+    return value
+
+
 def strict_loads(data) -> Any:
-    """JSON as Grundwerk's client reads responses: duplicate keys, NaN and Infinity refused (ValueError)
-    - a decision must mean one thing to every reader."""
+    """JSON as Grundwerk's client reads responses: duplicate keys, NaN, Infinity and numbers that overflow
+    a double (1e400) refused (ValueError) - a decision must mean one thing to every reader."""
     if isinstance(data, (bytes, bytearray)):
         data = bytes(data).decode("utf-8")
-    return json.loads(data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    return json.loads(data, object_pairs_hook=_no_duplicates, parse_constant=_no_constant, parse_float=_finite)

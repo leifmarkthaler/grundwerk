@@ -12,8 +12,9 @@ but not uploaded to PyPI.
   strictly on the version in the hash - an unknown version is not valid, never a fallback.
 - Refused: NaN, infinities, integers beyond +-(2^53-1), invalid Unicode; a malformed decision is a
   False, never an exception.
-- The client parses responses strictly: duplicate keys, NaN and Infinity refused; a malformed answer
-  is `Unavailable`.
+- The client parses responses strictly: duplicate keys, NaN, Infinity and numbers overflowing a double
+  (1e400) refused; a malformed success answer
+  is `Unavailable`, a malformed refusal or error stays a refusal or error - never a decision.
 - Fixed v3 vectors (UTF-16 key order outside the BMP, NFC/NFD, negative zero, exponent and safe-integer
   boundaries, invalid inputs) computed without grundwerk and checked against the RFC author's
   JavaScript implementation (vendored, tests only; CI runs it on every platform).

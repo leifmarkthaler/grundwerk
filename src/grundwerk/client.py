@@ -45,6 +45,14 @@ def _json(r) -> Any:
     return hashing.strict_loads(r.content)
 
 
+def _error_text(r) -> str:
+    try:
+        body = _json(r) if r.content else {}
+        return str(body.get("error", "not found")) if isinstance(body, dict) else "not found"
+    except ValueError:
+        return "not found"
+
+
 def _body(r) -> Any:
     """A success response's body, strictly parsed (duplicate keys, NaN refused): a malformed answer is
     no answer - Unavailable, never a guess."""
@@ -95,14 +103,16 @@ class _Core:
             return
         if r.status_code == 404:
             from .nodes import NotFound
-            raise NotFound(_json(r).get("error", "not found") if r.content else "not found")
+            raise NotFound(_error_text(r))
         try:
             body = _json(r)
         except ValueError:
-            body = {"error": r.text[:200]}
+            body = None
+        if not isinstance(body, dict):                 # malformed: still a refusal or a failure, never a pass
+            body = {"error": f"HTTP {r.status_code} (malformed response)"}
         msg = body.get("error") or body.get("detail") or f"HTTP {r.status_code}"
         if r.status_code in (401, 403):
-            raise NotAuthorized(_decision(body["decision"]) if body.get("decision") else
+            raise NotAuthorized(_decision(body["decision"]) if isinstance(body.get("decision"), dict) else
                                 Decision("unauthenticated" if r.status_code == 401 else "denied", str(msg), {}, []))
         if r.status_code == 409:
             raise Conflict(msg)

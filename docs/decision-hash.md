@@ -74,7 +74,7 @@ Denied, unauthenticated and unavailable decisions are hashed and verified exactl
 
 ## Parsing: one meaning for every reader
 
-The grundwerk client parses responses strictly (`grundwerk.hashing.strict_loads`): duplicate keys,
+The grundwerk client parses responses strictly (`grundwerk.hashing.strict_loads`): duplicate keys, numbers that overflow a double (`1e400`),
 `NaN`, `Infinity` and invalid UTF-8 are refused - a decision must not mean one thing to one JSON parser
 and another to the next. A malformed answer is `Unavailable`, never a decision. Do the same when you
 read a kept decision back.

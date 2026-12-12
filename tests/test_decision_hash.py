@@ -12,7 +12,7 @@ import tempfile
 
 import pytest
 
-from grundwerk import Scope, hashing
+from grundwerk import NotAuthorized, Scope, hashing
 
 HERE = os.path.dirname(__file__)
 VECTORS = json.load(open(os.path.join(HERE, "vectors", "decision-hash-v2.json"), encoding="utf-8"))["vectors"]
@@ -205,7 +205,9 @@ def test_v3_mutations_are_detected():
 
 def test_strict_parsing():
     assert hashing.strict_loads(b'{"a":1,"b":[1,2]}') == {"a": 1, "b": [1, 2]}
-    for raw in (b'{"a":1,"a":2}', b'{"x":{"a":1,"a":1}}', b'[NaN]', b'{"a":-Infinity}', b'{"a":', b'\xff'):
+    assert hashing.strict_loads(b'[1.7976931348623157e308, 5e-324, 1e-400]') == [1.7976931348623157e308, 5e-324, 0.0]
+    for raw in (b'{"a":1,"a":2}', b'{"x":{"a":1,"a":1}}', b'[NaN]', b'{"a":-Infinity}', b'{"a":', b'\xff',
+                b'{"at":1e400}', b'{"at":-1e400}', b'[1.8e308]'):
         with pytest.raises(ValueError):
             hashing.strict_loads(raw)
 
@@ -234,11 +236,43 @@ def test_the_vectors_agree_with_the_rfc_authors_javascript():
     shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
 
 
-def test_the_client_refuses_a_malformed_answer(auth):
-    from grundwerk.client import _body
-    from grundwerk.store import Unavailable
+class _R:
+    def __init__(self, status, content):
+        self.status_code, self.content = status, content
+        self.text = content.decode("utf-8", "replace")
 
-    class R:
-        status_code, content = 200, b'{"outcome":"allowed","outcome":"denied"}'
-    with pytest.raises(Unavailable):
-        _body(R())
+
+MALFORMED = (b'{"outcome":"allowed","outcome":"denied"}', b'{"outcome":"allowed","at":1e400}',
+             b'{"outcome":"allowed","at":NaN}', b'{"outcome":', b'\xff\xfe', b'["allowed"]', b'"allowed"', b'null')
+
+
+def test_a_malformed_authority_answer_fails_closed():
+    """Success responses: Unavailable. Refusals and errors: still refusals and errors - a malformed body
+    never turns into a decision, let alone an allowed one."""
+    from grundwerk.client import Client, Conflict, _body
+    from grundwerk.nodes import NotFound
+    from grundwerk.store import Unavailable
+    for content in MALFORMED[:5]:
+        with pytest.raises(Unavailable):
+            _body(_R(200, content))
+    core = Client.__new__(Client)                     # _raise needs no connection
+    for content in MALFORMED:
+        for status, error in ((401, NotAuthorized), (403, NotAuthorized), (404, NotFound), (409, Conflict),
+                              (400, ValueError), (500, Unavailable), (503, Unavailable)):
+            with pytest.raises(error) as e:
+                core._raise(_R(status, content))
+            if error is NotAuthorized:
+                assert not e.value.decision.allowed
+    # a refusal whose decision field is not an object is still a refusal
+    with pytest.raises(NotAuthorized) as e:
+        core._raise(_R(403, b'{"error":"no","decision":"allowed"}'))
+    assert not e.value.decision.allowed
+
+
+def test_the_vendored_javascript_keeps_its_license_and_attribution():
+    d = os.path.join(HERE, "js", "canonicalize")
+    assert "Apache License" in open(os.path.join(d, "LICENSE"), encoding="utf-8").read(200)
+    note = open(os.path.join(d, "VENDORED.md"), encoding="utf-8").read()
+    assert "Samuel Erdtman" in note and "Apache-2.0" in note and "github.com/erdtman/canonicalize" in note
+    digest = hashlib.sha256(open(os.path.join(d, "canonicalize.js"), "rb").read()).hexdigest()
+    assert digest in note                                              # unmodified copy
