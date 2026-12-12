@@ -52,24 +52,80 @@ def _check(r) -> Dict:
     return r.json() if r.content else {}
 
 
-def host_facts() -> Dict:
-    """Basic, standard-library facts - None where the platform does not tell."""
-    facts: Dict = {"node_time": time.time()}
+CGROUP = "/sys/fs/cgroup"
+
+
+def in_container() -> bool:
+    """Capability detection: the runtimes' own markers (Docker, Podman), or an init that says so."""
+    return (os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
+            or bool(os.environ.get("container")))
+
+
+def _read(path: str) -> Optional[str]:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _container_facts(cgroup: str = CGROUP) -> Dict:
+    """Container scope (decision 0015): the container's own limits from its cgroup (v2) - never the
+    host's /proc/meminfo or load average, which describe the machine, not this environment."""
+    facts: Dict = {"scope": "container"}
+    limit, current = _read(os.path.join(cgroup, "memory.max")), _read(os.path.join(cgroup, "memory.current"))
+    if limit and limit != "max" and limit.isdigit():
+        facts["memory_total_mb"] = int(limit) // (1024 * 1024)
+        if current and current.isdigit():
+            facts["memory_free_mb"] = max(0, int(limit) - int(current)) // (1024 * 1024)
+    cpu = _read(os.path.join(cgroup, "cpu.max"))
+    if cpu:
+        quota, _, period = cpu.partition(" ")
+        if quota != "max" and quota.isdigit() and period.isdigit() and int(period):
+            facts["cpus"] = round(int(quota) / int(period), 3)
+    facts.setdefault("cpus", float(os.cpu_count() or 0) or None)
+    if facts["cpus"] is None:
+        del facts["cpus"]
+    return facts
+
+
+def _host_facts() -> Dict:
+    """Host scope: the machine - psutil where installed (grundwerk[node]: Linux and macOS alike),
+    else what /proc tells (Linux)."""
+    facts: Dict = {"scope": "host"}
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        facts.update(memory_total_mb=vm.total // (1024 * 1024), memory_free_mb=vm.available // (1024 * 1024),
+                     uptime_s=max(0.0, time.time() - psutil.boot_time()))
+        facts["cpus"] = float(psutil.cpu_count() or 0) or None
+    except ImportError:
+        try:
+            with open("/proc/meminfo") as f:
+                mem = {line.split(":")[0]: line.split()[1] for line in f}
+            facts["memory_total_mb"] = int(mem["MemTotal"]) // 1024
+            facts["memory_free_mb"] = int(mem.get("MemAvailable", mem.get("MemFree", 0))) // 1024
+            with open("/proc/uptime") as f:
+                facts["uptime_s"] = float(f.read().split()[0])
+        except (OSError, ValueError, KeyError):
+            pass
+        facts["cpus"] = float(os.cpu_count() or 0) or None
     try:
         facts["load_1m"] = os.getloadavg()[0]
     except (OSError, AttributeError):
         pass
+    return {k: v for k, v in facts.items() if v is not None}
+
+
+def host_facts(data_dir: str = "/") -> Dict:
+    """What a heartbeat reports: host scope when the agent runs natively (recommended - it needs no
+    privileges to see the machine), container scope when it runs in a container (then it describes
+    only its own environment; it is never given host privileges to see more)."""
+    facts = _container_facts() if in_container() else _host_facts()
+    facts["node_time"] = time.time()
     try:
-        facts["disk_free_mb"] = shutil.disk_usage("/").free // (1024 * 1024)
+        facts["disk_free_mb"] = shutil.disk_usage(data_dir).free // (1024 * 1024)
     except OSError:
-        pass
-    try:
-        with open("/proc/meminfo") as f:
-            mem = {line.split(":")[0]: line.split()[1] for line in f}
-        facts["memory_free_mb"] = int(mem.get("MemAvailable", mem.get("MemFree", 0))) // 1024
-        with open("/proc/uptime") as f:
-            facts["uptime_s"] = float(f.read().split()[0])
-    except (OSError, ValueError):
         pass
     return facts
 
@@ -129,7 +185,7 @@ class Agent:
             while True:
                 seq += 1
                 _check(c.post("/v1/nodes/self/heartbeat", json={"session": session, "seq": seq,
-                                                                "values": host_facts()}))
+                                                                "values": host_facts(self.dir)}))
                 sent += 1
                 if once or (beats is not None and sent >= beats):
                     return {"node": st["node"], "heartbeats": sent}

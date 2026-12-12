@@ -138,6 +138,9 @@ Milestone B - the node registry (decision 0012; `docs/nodes.md`):
 - The node agent: `grundwerk node enroll | run | rotate`, enrollment bundles
   (`grundwerk node-enrollment`); client methods for nodes and discovery.
 - Recovery invalidates enrollment codes and inventories nodes for re-enrollment.
+- Two observation scopes (decision 0015): heartbeats name `host` or `container`; a containerized agent
+  reports its cgroup limits, not the host's memory; host facts via psutil (`grundwerk[node]`, Linux
+  and macOS) with /proc as fallback.
 - `cryptography` joins the `[server]` extra (the local CA).
 - Tested end to end: a controller and two node agents in separate processes over real TLS.
 

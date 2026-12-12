@@ -54,6 +54,19 @@ grundwerk node run --data-dir /var/lib/grundwerk-node
   receipt time: `fresh`, `stale` (no heartbeat for 3 intervals), `unknown` (none) - never "healthy"
   from silence; a node that is not active shows its status instead (`disabled`, `revoked`, `retired`).
 
+### Observation scope
+
+Every heartbeat says what its values describe:
+
+- **`host`**: the agent runs natively and reports the machine: memory, CPUs, load and uptime. It uses
+  psutil when installed (`pip install "grundwerk[node]"`, on Linux and macOS alike), otherwise what
+  `/proc` tells on Linux. **This is the recommended way to run a node agent**, even when Gleitzeit and
+  the Grundwerk server run in containers.
+- **`container`**: the agent runs in a container (detected by the runtime's markers) and reports only
+  its own environment: memory limit and usage and its CPU quota from its cgroup. It does not report the
+  host's load or memory, which describe the machine and not the container. A container never gets
+  host privileges just to observe more.
+
 ## States and credentials
 
 `active`, `disabled` (refused, reversible), `revoked` (every credential, pending ones too), `retired`

@@ -20,7 +20,7 @@ churn therefore never makes an authorization read retry.
   valid) - a revoked node cannot keep reporting."""
 import json
 import time
-from typing import Dict, Optional
+from typing import Dict, Optional, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -55,6 +55,9 @@ class Values(BaseModel):
     """What a heartbeat reports - basic host facts; typed, unknown fields refused."""
     model_config = ConfigDict(extra="forbid")
     node_time: float
+    scope: Optional[Literal["host", "container"]] = None    # what the values describe (decision 0015)
+    memory_total_mb: Optional[int] = Field(default=None, ge=0)
+    cpus: Optional[float] = Field(default=None, ge=0)
     uptime_s: Optional[float] = Field(default=None, ge=0)
     load_1m: Optional[float] = Field(default=None, ge=0)
     memory_free_mb: Optional[int] = Field(default=None, ge=0)
