@@ -70,6 +70,25 @@ def test_full_verification_restores_into_a_throwaway_server(tmp_path):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def test_full_verification_of_a_backup_taken_before_a_migration(tmp_path, monkeypatch):
+    """A pre-migration backup is of the older schema by definition - full verification must accept it
+    (found by CI on 0.1.0: locally the older redis-server made full verification fall back to live)."""
+    import tempfile
+    from grundwerk import ids, migrations
+    from grundwerk.managed import ManagedRedis
+    d = tempfile.mkdtemp(prefix="gw-")
+    try:
+        with ManagedRedis(os.path.join(d, "src")) as m:              # same redis-server: full is possible
+            store = RedisStore(m.client(), ids.new_id("authority"), create=True)
+            Authority(store, POLICY).bootstrap("root")
+            out = str(tmp_path / "b.tar.gz")
+            archive.create(store, out)
+        monkeypatch.setattr(migrations, "CURRENT", migrations.CURRENT + 2)   # this code needs a newer schema
+        assert archive.verify(out, full=True)["level"] == "full"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 @needs_server
 def test_full_verification_refuses_an_older_redis_than_the_source(world, tmp_path):
     """Explicit version compatibility: DUMP payloads of a newer Redis may not load into an older one -
